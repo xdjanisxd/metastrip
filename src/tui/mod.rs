@@ -34,6 +34,13 @@ enum FocusPane {
     Inspector,
 }
 
+#[derive(Debug, Clone)]
+struct PathSuggestion {
+    display: String,
+    full_input: String,
+    is_dir: bool,
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -69,6 +76,10 @@ struct App {
     keep_orientation: bool,
     filter_query: String,
     path_input: String,
+    path_suggestions: Vec<PathSuggestion>,
+    path_suggestion_idx: usize,
+    path_suggestion_state: ListState,
+    path_suggestion_touched: bool,
     input_mode: InputMode,
     focus: FocusPane,
     only_risky: bool,
@@ -98,6 +109,10 @@ impl App {
             keep_orientation: true,
             filter_query: String::new(),
             path_input: String::new(),
+            path_suggestions: Vec::new(),
+            path_suggestion_idx: 0,
+            path_suggestion_state: ListState::default(),
+            path_suggestion_touched: false,
             input_mode: InputMode::Normal,
             focus: FocusPane::FileList,
             only_risky: false,
@@ -514,7 +529,12 @@ impl App {
             KeyCode::PageDown => self.move_detail_down(10),
             KeyCode::PageUp => self.move_detail_up(10),
             KeyCode::Char('p') => {
-                self.path_input = self.root.display().to_string();
+                let mut initial = self.root.display().to_string();
+                if self.root.is_dir() && !initial.ends_with('/') {
+                    initial.push('/');
+                }
+                self.path_input = initial;
+                self.refresh_path_suggestions();
                 self.input_mode = InputMode::ChangePath;
             }
             KeyCode::Char(' ') => self.toggle_mark(),
@@ -615,15 +635,85 @@ impl App {
         }
     }
 
-    fn handle_path_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
-            self.path_input.clear();
+    fn refresh_path_suggestions(&mut self) {
+        self.path_suggestions = compute_path_suggestions(&self.path_input);
+        self.path_suggestion_idx = 0;
+        self.path_suggestion_touched = false;
+        if self.path_suggestions.is_empty() {
+            self.path_suggestion_state.select(None);
+        } else {
+            self.path_suggestion_state.select(Some(0));
+        }
+    }
+
+    fn move_path_suggestion_down(&mut self) {
+        if self.path_suggestions.is_empty() {
             return;
+        }
+        self.path_suggestion_idx =
+            (self.path_suggestion_idx + 1).min(self.path_suggestions.len() - 1);
+        self.path_suggestion_state
+            .select(Some(self.path_suggestion_idx));
+        self.path_suggestion_touched = true;
+    }
+
+    fn move_path_suggestion_up(&mut self) {
+        if self.path_suggestions.is_empty() {
+            return;
+        }
+        self.path_suggestion_idx = self.path_suggestion_idx.saturating_sub(1);
+        self.path_suggestion_state
+            .select(Some(self.path_suggestion_idx));
+        self.path_suggestion_touched = true;
+    }
+
+    fn accept_path_suggestion(&mut self) {
+        if let Some(s) = self.path_suggestions.get(self.path_suggestion_idx).cloned() {
+            self.path_input = s.full_input;
+            self.refresh_path_suggestions();
+        }
+    }
+
+    fn handle_path_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('u') => {
+                    self.path_input.clear();
+                    self.refresh_path_suggestions();
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('j') => {
+                    self.move_path_suggestion_down();
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('k') => {
+                    self.move_path_suggestion_up();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
+            KeyCode::Down => self.move_path_suggestion_down(),
+            KeyCode::Up => self.move_path_suggestion_up(),
+            KeyCode::Tab => self.accept_path_suggestion(),
             KeyCode::Enter => {
-                let target = self.path_input.clone();
+                let target = if self.path_suggestion_touched {
+                    self.path_suggestions
+                        .get(self.path_suggestion_idx)
+                        .map(|s| s.full_input.clone())
+                        .unwrap_or_else(|| self.path_input.clone())
+                } else {
+                    let expanded = expand_tilde(self.path_input.trim());
+                    if expanded.exists() {
+                        self.path_input.clone()
+                    } else if let Some(first) = self.path_suggestions.first() {
+                        first.full_input.clone()
+                    } else {
+                        self.path_input.clone()
+                    }
+                };
                 self.input_mode = InputMode::Normal;
                 self.change_root_path(&target);
             }
@@ -633,12 +723,14 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.path_input.pop();
+                self.refresh_path_suggestions();
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.path_input.push(c);
+                self.refresh_path_suggestions();
             }
             _ => {}
         }
@@ -1254,11 +1346,35 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(footer, area);
 }
 
-fn draw_path_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let popup_area = centered_rect(68, 8, area);
+fn draw_path_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let modal_height = area.height.saturating_sub(4).clamp(10, 20);
+    let popup_area = centered_rect(72, modal_height, area);
     frame.render_widget(Clear, popup_area);
 
-    let max_display = popup_area.width.saturating_sub(8) as usize;
+    let count = app.path_suggestions.len();
+    let title = format!(" Change Path ({count} match(es)) ");
+    let outer_block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    let inner = outer_block.inner(popup_area);
+    frame.render_widget(outer_block, popup_area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let max_display = sections[0].width.saturating_sub(5) as usize;
     let shown_input = if app.path_input.chars().count() > max_display && max_display > 3 {
         let skip = app.path_input.chars().count() - (max_display - 1);
         format!("…{}", app.path_input.chars().skip(skip).collect::<String>())
@@ -1266,15 +1382,14 @@ fn draw_path_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
         app.path_input.clone()
     };
 
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "Enter directory or file path (supports ~):",
-            Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(""),
+    let input_para = Paragraph::new(vec![
         Line::from(vec![
-            Span::styled(" > ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " > ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 shown_input,
                 Style::default()
@@ -1283,44 +1398,169 @@ fn draw_path_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
             ),
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "[Enter] Open",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                "[Ctrl+u] Clear",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                "[Esc] Cancel",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-    ];
+        Line::from(Span::styled(
+            " Type to filter paths live (supports ~)",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(input_para, sections[0]);
 
-    let modal = Paragraph::new(lines)
-        .alignment(ratatui::layout::Alignment::Left)
-        .block(
-            Block::default()
-                .title(" Change Path ")
-                .borders(Borders::ALL)
-                .border_style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-        );
-    frame.render_widget(modal, popup_area);
+    let sep = Paragraph::new(Line::from(Span::styled(
+        "─".repeat(sections[1].width as usize),
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(sep, sections[1]);
+
+    if app.path_suggestions.is_empty() {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            "  No matching directories or files",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(empty, sections[2]);
+    } else {
+        let items: Vec<ListItem<'_>> = app
+            .path_suggestions
+            .iter()
+            .map(|s| {
+                if s.is_dir {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            "[DIR] ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            s.display.as_str(),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]))
+                } else {
+                    ListItem::new(Line::from(vec![
+                        Span::styled("      ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(s.display.as_str(), Style::default().fg(Color::White)),
+                    ]))
+                }
+            })
+            .collect();
+
+        let list = List::new(items)
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(35, 50, 70))
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, sections[2], &mut app.path_suggestion_state);
+
+        if count > sections[2].height as usize {
+            let mut sb_state = ScrollbarState::new(count).position(app.path_suggestion_idx);
+            let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("↑"))
+                .end_symbol(Some("↓"));
+            frame.render_stateful_widget(sb, sections[2], &mut sb_state);
+        }
+    }
+
+    let hint = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " [Tab]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(":Complete  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[↑/↓]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(":Select  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[Enter]",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(":Open  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[Ctrl+u]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(":Clear  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[Esc]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(":Cancel", Style::default().fg(Color::DarkGray)),
+    ]));
+    frame.render_widget(hint, sections[3]);
+}
+
+fn compute_path_suggestions(raw_input: &str) -> Vec<PathSuggestion> {
+    let trimmed = raw_input.trim();
+    let (base_display, dir_to_read, prefix) = if trimmed.is_empty() {
+        (String::new(), PathBuf::from("."), String::new())
+    } else if trimmed == "~" {
+        ("~/".to_string(), expand_tilde("~"), String::new())
+    } else if trimmed.ends_with('/') {
+        let dir = expand_tilde(trimmed);
+        (trimmed.to_string(), dir, String::new())
+    } else if let Some(slash_pos) = trimmed.rfind('/') {
+        let dir_part = &trimmed[..=slash_pos];
+        let name_part = &trimmed[slash_pos + 1..];
+        let dir = expand_tilde(dir_part);
+        (dir_part.to_string(), dir, name_part.to_string())
+    } else {
+        (String::new(), PathBuf::from("."), trimmed.to_string())
+    };
+
+    let Ok(read_dir) = std::fs::read_dir(&dir_to_read) else {
+        return Vec::new();
+    };
+
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let show_hidden = prefix.starts_with('.');
+
+    let mut suggestions: Vec<PathSuggestion> = read_dir
+        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                return None;
+            }
+            if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                return None;
+            }
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let display = if is_dir {
+                format!("{name}/")
+            } else {
+                name.clone()
+            };
+            let full_input = format!("{base_display}{display}");
+            Some(PathSuggestion {
+                display,
+                full_input,
+                is_dir,
+            })
+        })
+        .collect();
+
+    suggestions.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.display.to_ascii_lowercase().cmp(&b.display.to_ascii_lowercase()))
+    });
+    suggestions.truncate(80);
+    suggestions
 }
 
 fn expand_tilde(input: &str) -> PathBuf {
