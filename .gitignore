@@ -1,0 +1,8 @@
+/target
+metastrip_clean/
+*.swp
+*.swo
+*.bak
+.DS_Store
+.idea/
+.vscode/

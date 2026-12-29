@@ -1,0 +1,213 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Unsupported file format: {0}")]
+    UnsupportedFormat(String),
+    #[error("Failed to parse file metadata: {0}")]
+    ParseError(String),
+    #[error("Failed to clean file metadata: {0}")]
+    CleanError(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RiskLevel {
+    Clean,
+    Low,
+    Medium,
+    High,
+}
+
+impl fmt::Display for RiskLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RiskLevel::Clean => write!(f, "CLEAN"),
+            RiskLevel::Low => write!(f, "LOW"),
+            RiskLevel::Medium => write!(f, "MEDIUM"),
+            RiskLevel::High => write!(f, "HIGH"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FormatKind {
+    Jpeg,
+    Png,
+    WebP,
+    Pdf,
+    Office,
+    OpenDocument,
+}
+
+impl fmt::Display for FormatKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FormatKind::Jpeg => write!(f, "JPEG"),
+            FormatKind::Png => write!(f, "PNG"),
+            FormatKind::WebP => write!(f, "WEBP"),
+            FormatKind::Pdf => write!(f, "PDF"),
+            FormatKind::Office => write!(f, "OFFICE"),
+            FormatKind::OpenDocument => write!(f, "ODF"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataEntry {
+    pub key: String,
+    pub value: String,
+    pub category: String,
+    pub risk: RiskLevel,
+    pub will_remove: bool,
+}
+
+impl MetadataEntry {
+    pub fn new(
+        key: impl Into<String>,
+        value: impl Into<String>,
+        category: impl Into<String>,
+        risk: RiskLevel,
+        will_remove: bool,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+            category: category.into(),
+            risk,
+            will_remove,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReport {
+    pub path: PathBuf,
+    pub format: FormatKind,
+    pub size_bytes: u64,
+    pub entries: Vec<MetadataEntry>,
+    pub warnings: Vec<String>,
+    pub risk: RiskLevel,
+    pub error: Option<String>,
+}
+
+impl FileReport {
+    pub fn compute_risk(entries: &[MetadataEntry]) -> RiskLevel {
+        entries
+            .iter()
+            .map(|e| e.risk)
+            .max()
+            .unwrap_or(RiskLevel::Clean)
+    }
+
+    pub fn removable_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.will_remove).count()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CleanMode {
+    SafeCopy,
+    InPlace,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanOptions {
+    pub mode: CleanMode,
+    pub output_dir: Option<PathBuf>,
+    pub keep_orientation: bool,
+    pub dry_run: bool,
+}
+
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            mode: CleanMode::SafeCopy,
+            output_dir: None,
+            keep_orientation: true,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanReport {
+    pub input_path: PathBuf,
+    pub output_path: PathBuf,
+    pub format: FormatKind,
+    pub removed_count: usize,
+    pub remaining_entries: Vec<MetadataEntry>,
+    pub warnings: Vec<String>,
+    pub dry_run: bool,
+}
+
+/// Helper to classify a metadata key into a privacy RiskLevel.
+pub fn classify_risk(key: &str) -> RiskLevel {
+    let lower = key.to_ascii_lowercase();
+
+    // High risk: location, identity, unique device identifiers, local paths, embedded thumbnails
+    let high_patterns = [
+        "gps",
+        "latitude",
+        "longitude",
+        "altitude",
+        "serial",
+        "author",
+        "creator",
+        "lastmodifiedby",
+        "last_modified_by",
+        "owner",
+        "artist",
+        "email",
+        "mail",
+        "user",
+        "thumbnail",
+        "comment",
+        "description",
+        "path",
+        "manager",
+        "subject",
+        "title",
+        "keywords",
+    ];
+    if high_patterns.iter().any(|p| lower.contains(p)) {
+        return RiskLevel::High;
+    }
+
+    // Medium risk: device/software fingerprinting, timestamps, organization
+    let medium_patterns = [
+        "make",
+        "model",
+        "lens",
+        "software",
+        "producer",
+        "application",
+        "company",
+        "date",
+        "time",
+        "created",
+        "modified",
+        "revision",
+        "editing",
+        "xmp",
+        "iptc",
+        "exif",
+        "text",
+        "ztxt",
+        "itxt",
+        "history",
+        "copyright",
+        "template",
+    ];
+    if medium_patterns.iter().any(|p| lower.contains(p)) {
+        return RiskLevel::Medium;
+    }
+
+    RiskLevel::Low
+}
