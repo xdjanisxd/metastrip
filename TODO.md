@@ -3,19 +3,19 @@
 ## 1. Yeni Formatlar
 
 ### Ses Dosyaları (MP3, FLAC, OGG, WAV, M4A)
-- [ ] `lofty` crate'i ile harici bağımlılıksız ses metadata işleyicisi (`src/handlers/audio.rs`)
-- [ ] ID3v1/v2, Vorbis Comments, APE ve MP4 ses etiketlerini inceleme ve temizleme
-- [ ] Encoder yazılımı, yorum alanları ve gömülü albüm kapağı (picture) tespiti/temizliği
-- [ ] Sentetik test dosyalarıyla entegrasyon testleri
+- [x] `lofty` crate'i ile harici bağımlılıksız ses metadata işleyicisi (`src/handlers/audio.rs`)
+- [x] ID3v1/v2, Vorbis Comments, APE ve MP4 ses etiketlerini inceleme ve temizleme
+- [x] Encoder yazılımı, yorum alanları ve gömülü albüm kapağı (picture) tespiti/temizliği
+- [x] Sentetik test dosyalarıyla entegrasyon testleri
 
 ### Video Dosyaları (MP4, MOV, M4V)
-- [ ] Saf Rust ISOBMFF (box/atom) tabanlı kayıpsız video metadata işleyicisi (`src/handlers/video.rs`)
-- [ ] `udta`, `meta`, `©xyz` (GPS), cihaz modeli ve oluşturma zamanı atomlarını inceleme ve temizleme
-- [ ] Büyük video dosyalarında bellek dostu atom işleme ve bütünlük doğrulaması
+- [x] Saf Rust ISOBMFF (box/atom) tabanlı kayıpsız video metadata işleyicisi (`src/handlers/video.rs`)
+- [x] `udta`, `meta`, `©xyz` (GPS), cihaz modeli ve oluşturma zamanı atomlarını inceleme ve temizleme
+- [x] Büyük video dosyalarında bellek dostu atom işleme ve bütünlük doğrulaması
 
 ### HEIC / AVIF & SVG
-- [ ] **SVG (`src/handlers/svg.rs`):** `quick-xml` ile `<metadata>`, `rdf:RDF`, `dc:*`, Inkscape/Illustrator (`inkscape:*`, `sodipodi:*`) ve XML yorumlarını inceleme/temizleme
-- [ ] **HEIC / AVIF:** ISOBMFF `meta` / `iinf` / `Exif` / `XMP` kutularının tespiti ve kayıpsız temizliği
+- [x] **SVG (`src/handlers/svg.rs`):** `quick-xml` ile `<metadata>`, `rdf:RDF`, `dc:*`, Inkscape/Illustrator (`inkscape:*`, `sodipodi:*`) ve XML yorumlarını inceleme/temizleme
+- [x] **HEIC / AVIF:** ISOBMFF `meta` / `iinf` / `Exif` / `XMP` kutularının tespiti ve kayıpsız temizliği
 
 ---
 
@@ -28,6 +28,6 @@
 ---
 
 ## 3. GitHub Actions CI & Hazır Release Binary'leri
-- [ ] `.github/workflows/ci.yml`: Her push ve PR'da `cargo test`, `cargo clippy --all-targets -- -D warnings` ve `cargo fmt --check`
-- [ ] `.github/workflows/release.yml`: `v*` tag'i atıldığında Linux (`x86_64-unknown-linux-gnu`, opsiyonel `musl`) ve macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) için otomatik release derlemesi
-- [ ] SHA-256 checksum dosyaları ile birlikte GitHub Releases'a otomatik yükleme
+- [x] `.github/workflows/ci.yml`: Her push ve PR'da `cargo test`, `cargo clippy --all-targets -- -D warnings` ve `cargo fmt --check`
+- [x] `.github/workflows/release.yml`: `v*` tag'i atıldığında Linux (`x86_64-unknown-linux-gnu`, opsiyonel `musl`) ve macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) için otomatik release derlemesi
+- [x] SHA-256 checksum dosyaları ile birlikte GitHub Releases'a otomatik yükleme

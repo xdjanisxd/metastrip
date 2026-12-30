@@ -43,7 +43,8 @@ impl MetadataHandler for OfficeHandler {
         format: FormatKind,
     ) -> Result<(Vec<MetadataEntry>, Vec<String>), CoreError> {
         let file = File::open(path)?;
-        let mut archive = ZipArchive::new(file).map_err(|e| CoreError::ParseError(e.to_string()))?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| CoreError::ParseError(e.to_string()))?;
 
         let mut entries = Vec::new();
         let mut warnings = Vec::new();
@@ -175,8 +176,8 @@ impl MetadataHandler for OfficeHandler {
                             if !opts.should_keep("docProps:thumbnail") {
                                 continue;
                             }
-                            let options =
-                                SimpleFileOptions::default().compression_method(entry.compression());
+                            let options = SimpleFileOptions::default()
+                                .compression_method(entry.compression());
                             writer
                                 .start_file(&name, options)
                                 .map_err(|e| CoreError::CleanError(e.to_string()))?;
@@ -252,8 +253,8 @@ impl MetadataHandler for OfficeHandler {
                             if !opts.should_keep("Thumbnails:thumbnail") {
                                 continue;
                             }
-                            let options =
-                                SimpleFileOptions::default().compression_method(entry.compression());
+                            let options = SimpleFileOptions::default()
+                                .compression_method(entry.compression());
                             writer
                                 .start_file(&name, options)
                                 .map_err(|e| CoreError::CleanError(e.to_string()))?;
@@ -305,9 +306,7 @@ impl MetadataHandler for OfficeHandler {
 
         let (remaining_entries, mut post_warnings) = self.inspect(output, format)?;
         warnings.append(&mut post_warnings);
-        let removed_count = before_entries
-            .len()
-            .saturating_sub(remaining_entries.len());
+        let removed_count = before_entries.len().saturating_sub(remaining_entries.len());
 
         Ok(CleanReport {
             input_path: input.to_path_buf(),
@@ -415,8 +414,7 @@ fn parse_xml_leaf_entries(
             Ok(Event::CData(e)) => {
                 if let Some(top) = stack.last_mut() {
                     if !top.1 {
-                        top.2
-                            .push_str(String::from_utf8_lossy(e.as_ref()).as_ref());
+                        top.2.push_str(String::from_utf8_lossy(e.as_ref()).as_ref());
                     }
                 }
             }
@@ -447,9 +445,10 @@ fn parse_xml_leaf_entries(
 }
 
 fn has_keep_prefix(opts: &CleanOptions, prefix: &str) -> bool {
-    opts.keep_keys
-        .iter()
-        .any(|k| k.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(':')))
+    opts.keep_keys.iter().any(|k| {
+        k.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 fn filter_xml_at_depth(
@@ -631,10 +630,7 @@ fn filter_custom_xml(
                 }
             }
             Err(e) => {
-                warnings.push(format!(
-                    "XML filter warning in docProps/custom.xml: {}",
-                    e
-                ));
+                warnings.push(format!("XML filter warning in docProps/custom.xml: {}", e));
                 return None;
             }
         }

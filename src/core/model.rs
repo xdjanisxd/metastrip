@@ -45,6 +45,17 @@ pub enum FormatKind {
     Pdf,
     Office,
     OpenDocument,
+    Mp3,
+    Flac,
+    Ogg,
+    Wav,
+    M4a,
+    Mp4,
+    Mov,
+    M4v,
+    Svg,
+    Heic,
+    Avif,
 }
 
 impl fmt::Display for FormatKind {
@@ -56,6 +67,17 @@ impl fmt::Display for FormatKind {
             FormatKind::Pdf => write!(f, "PDF"),
             FormatKind::Office => write!(f, "OFFICE"),
             FormatKind::OpenDocument => write!(f, "ODF"),
+            FormatKind::Mp3 => write!(f, "MP3"),
+            FormatKind::Flac => write!(f, "FLAC"),
+            FormatKind::Ogg => write!(f, "OGG"),
+            FormatKind::Wav => write!(f, "WAV"),
+            FormatKind::M4a => write!(f, "M4A"),
+            FormatKind::Mp4 => write!(f, "MP4"),
+            FormatKind::Mov => write!(f, "MOV"),
+            FormatKind::M4v => write!(f, "M4V"),
+            FormatKind::Svg => write!(f, "SVG"),
+            FormatKind::Heic => write!(f, "HEIC"),
+            FormatKind::Avif => write!(f, "AVIF"),
         }
     }
 }
@@ -196,6 +218,11 @@ pub fn classify_risk(key: &str) -> RiskLevel {
         "subject",
         "title",
         "keywords",
+        "location",
+        "xyz",
+        "picture",
+        "artwork",
+        "cover",
     ];
     if high_patterns.iter().any(|p| lower.contains(p)) {
         return RiskLevel::High;
@@ -225,6 +252,13 @@ pub fn classify_risk(key: &str) -> RiskLevel {
         "history",
         "copyright",
         "template",
+        "encoder",
+        "device",
+        "creation",
+        "inkscape",
+        "sodipodi",
+        "rdf",
+        "udta",
     ];
     if medium_patterns.iter().any(|p| lower.contains(p)) {
         return RiskLevel::Medium;

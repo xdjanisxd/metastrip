@@ -1,7 +1,5 @@
 use crate::core::handler::HandlerRegistry;
-use crate::core::model::{
-    CleanMode, CleanOptions, CleanReport, CoreError, FileReport, RiskLevel,
-};
+use crate::core::model::{CleanMode, CleanOptions, CleanReport, CoreError, FileReport, RiskLevel};
 use crate::core::scanner::{clean_file, inspect_file, scan_path, ScanOptions};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
@@ -173,7 +171,9 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             };
             cmd_clean(&path, &scan_opts, &clean_opts, json)
         }
-        Some(Commands::Verify { path, strict, json }) => cmd_verify(&path, &scan_opts, strict, json),
+        Some(Commands::Verify { path, strict, json }) => {
+            cmd_verify(&path, &scan_opts, strict, json)
+        }
     }
 }
 
@@ -309,10 +309,7 @@ fn cmd_inspect(path: &Path, json: bool) -> Result<ExitCode, CoreError> {
             "\n{:<8} {:<14} {:<24} {:<8} VALUE",
             "RISK", "CATEGORY", "KEY", "ACTION"
         );
-        println!(
-            "{:-<8} {:-<14} {:-<24} {:-<8} {:-<24}",
-            "", "", "", "", ""
-        );
+        println!("{:-<8} {:-<14} {:-<24} {:-<8} {:-<24}", "", "", "", "", "");
         for entry in &report.entries {
             let action = if entry.will_remove { "REMOVE" } else { "KEEP" };
             println!(
@@ -398,7 +395,10 @@ fn cmd_clean(
     }
 
     if cleaned.is_empty() && errors.is_empty() {
-        println!("No files with removable metadata found in {}", path.display());
+        println!(
+            "No files with removable metadata found in {}",
+            path.display()
+        );
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -492,7 +492,11 @@ fn cmd_verify(
     }
 
     if !leaking_files.is_empty() {
-        println!("FAIL: {} file(s) contain metadata at or above {} risk:", leaking_files.len(), threshold);
+        println!(
+            "FAIL: {} file(s) contain metadata at or above {} risk:",
+            leaking_files.len(),
+            threshold
+        );
         for report in &leaking_files {
             println!(
                 "  {:<8} {:<8} {:>4} removable  {}",

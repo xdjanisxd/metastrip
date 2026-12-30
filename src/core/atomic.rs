@@ -7,7 +7,11 @@ use tempfile::NamedTempFile;
 /// Writes `data` atomically to `target_path` by writing to a temporary file
 /// in the same directory, flushing, syncing, and atomically persisting it.
 /// Preserves permissions from `source_path` when available.
-pub fn write_atomic(target_path: &Path, data: &[u8], source_path: Option<&Path>) -> Result<(), CoreError> {
+pub fn write_atomic(
+    target_path: &Path,
+    data: &[u8],
+    source_path: Option<&Path>,
+) -> Result<(), CoreError> {
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

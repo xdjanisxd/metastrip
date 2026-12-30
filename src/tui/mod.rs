@@ -94,7 +94,10 @@ impl App {
         let registry = HandlerRegistry::with_default_handlers();
         let reports = scan_path(&root, &registry, &scan_opts);
         let initial_count = reports.len();
-        let risky_count = reports.iter().filter(|r| r.risk != RiskLevel::Clean).count();
+        let risky_count = reports
+            .iter()
+            .filter(|r| r.risk != RiskLevel::Clean)
+            .count();
 
         let mut app = Self {
             root,
@@ -432,7 +435,10 @@ impl App {
                 "Cleaned {cleaned_ok} file(s), removed {total_removed} metadata entry(s){mode_dest}."
             );
         } else {
-            let first = errors.first().map(String::as_str).unwrap_or("unknown error");
+            let first = errors
+                .first()
+                .map(String::as_str)
+                .unwrap_or("unknown error");
             self.status_message = format!(
                 "Cleaned {cleaned_ok} file(s) ({total_removed} removed){mode_dest}; {} error(s): {first}",
                 errors.len()
@@ -631,10 +637,8 @@ impl App {
                 } else {
                     "All files"
                 };
-                self.status_message = format!(
-                    "Filter: {label} ({} shown).",
-                    self.filtered_indices.len()
-                );
+                self.status_message =
+                    format!("Filter: {label} ({} shown).", self.filtered_indices.len());
             }
             KeyCode::Char('/') => {
                 self.input_mode = InputMode::Filter;
@@ -927,10 +931,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!("Clean:{clean}"),
-            Style::default().fg(Color::Green),
-        ),
+        Span::styled(format!("Clean:{clean}"), Style::default().fg(Color::Green)),
         Span::raw("  |  "),
         Span::styled(mode_label, mode_style),
         Span::raw("  "),
@@ -1286,10 +1287,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(
-                app.filter_query.as_str(),
-                Style::default().fg(Color::White),
-            ),
+            Span::styled(app.filter_query.as_str(), Style::default().fg(Color::White)),
             Span::styled("_", Style::default().fg(Color::Yellow)),
             Span::styled(
                 "   (Enter:Apply  Esc:Clear)",
@@ -1621,9 +1619,11 @@ fn compute_path_suggestions(raw_input: &str) -> Vec<PathSuggestion> {
         .collect();
 
     suggestions.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.display.to_ascii_lowercase().cmp(&b.display.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.display
+                .to_ascii_lowercase()
+                .cmp(&b.display.to_ascii_lowercase())
+        })
     });
     suggestions.truncate(80);
     suggestions

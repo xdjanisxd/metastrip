@@ -15,36 +15,240 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+fn clean_opts(dir: &Path, keep: &[&str]) -> CleanOptions {
+    CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(dir.to_path_buf()),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys: keep.iter().map(|key| (*key).to_string()).collect(),
+    }
+}
+
+fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn append_box(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&mp4_box(kind, payload));
+}
+
+fn full_box(kind: &[u8; 4], version_flags: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut body = version_flags.to_vec();
+    body.extend_from_slice(payload);
+    mp4_box(kind, &body)
+}
+
+fn heif_fixture(brand: &[u8; 4]) -> Vec<u8> {
+    let image = b"IMAGE_PAYLOAD_1234";
+    let exif = [0u8, 0, 0, 0]
+        .into_iter()
+        .chain(build_make_and_orientation_exif("SecretCam", 6))
+        .collect::<Vec<_>>();
+    let xmp = b"<x:xmpmeta>SENSITIVE_XMP_PACKET</x:xmpmeta>";
+    let ftyp = {
+        let mut p = brand.to_vec();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(brand);
+        mp4_box(b"ftyp", &p)
+    };
+    let mut hdlr_body = vec![0; 8];
+    hdlr_body.extend_from_slice(b"pict");
+    hdlr_body.extend_from_slice(&[0; 12]);
+    hdlr_body.push(0);
+    let hdlr = full_box(b"hdlr", [0; 4], &hdlr_body);
+
+    let mut iinf_body = vec![0, 0, 0, 0];
+    iinf_body.extend_from_slice(&3u16.to_be_bytes());
+    for (id, typ, extra) in [
+        (1u16, b"av01" as &[u8; 4], b"image\0".as_slice()),
+        (2, b"Exif", b"exif\0"),
+        (3, b"mime", b"xmp\0application/rdf+xml\0"),
+    ] {
+        let mut payload = vec![2, 0, 0, 0];
+        payload.extend_from_slice(&id.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(typ);
+        payload.extend_from_slice(extra);
+        append_box(&mut iinf_body, b"infe", &payload);
+    }
+    let iinf = mp4_box(b"iinf", &iinf_body);
+    let mut iref_body = vec![0; 4];
+    for from in [2u16, 3] {
+        let mut ref_body = from.to_be_bytes().to_vec();
+        ref_body.extend_from_slice(&1u16.to_be_bytes());
+        ref_body.extend_from_slice(&1u16.to_be_bytes());
+        append_box(&mut iref_body, b"cdsc", &ref_body);
+    }
+    let iref = mp4_box(b"iref", &iref_body);
+    let payloads = [image.as_slice(), exif.as_slice(), xmp.as_slice()];
+    let mut mdat_payload = Vec::new();
+    for payload in payloads {
+        mdat_payload.extend_from_slice(payload);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_payload);
+    let mut iloc_payload = vec![0; 6]; // version/flags, offset/length/base-offset sizes
+    iloc_payload[4] = 0x44;
+    iloc_payload.extend_from_slice(&3u16.to_be_bytes());
+    for (id, payload) in (1u16..=3).zip(payloads) {
+        iloc_payload.extend_from_slice(&id.to_be_bytes());
+        iloc_payload.extend_from_slice(&0u16.to_be_bytes());
+        iloc_payload.extend_from_slice(&1u16.to_be_bytes());
+        iloc_payload.extend_from_slice(&0u32.to_be_bytes());
+        iloc_payload.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    }
+    let iloc = mp4_box(b"iloc", &iloc_payload);
+    let mut meta_payload = vec![0; 4];
+    meta_payload.extend(&hdlr);
+    meta_payload.extend(&iinf);
+    meta_payload.extend(&iref);
+    meta_payload.extend(&iloc);
+    let meta = mp4_box(b"meta", &meta_payload);
+    let mdat_start = ftyp.len() + meta.len() + 8;
+    let mut meta_payload = vec![0; 4];
+    meta_payload.extend(hdlr);
+    meta_payload.extend(iinf);
+    meta_payload.extend(iref);
+    // Rebuild iloc with absolute file offsets.
+    let mut iloc_payload = vec![0; 6];
+    iloc_payload[4] = 0x44;
+    iloc_payload.extend_from_slice(&3u16.to_be_bytes());
+    let mut relative = 0usize;
+    for (id, payload) in (1u16..=3).zip(payloads) {
+        iloc_payload.extend_from_slice(&id.to_be_bytes());
+        iloc_payload.extend_from_slice(&0u16.to_be_bytes());
+        iloc_payload.extend_from_slice(&1u16.to_be_bytes());
+        iloc_payload.extend_from_slice(&((mdat_start + relative) as u32).to_be_bytes());
+        iloc_payload.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        relative += payload.len();
+    }
+    meta_payload.extend(mp4_box(b"iloc", &iloc_payload));
+    let meta = mp4_box(b"meta", &meta_payload);
+    let mdat_start = ftyp.len() + meta.len() + 8;
+    let mut data = ftyp;
+    data.extend(meta);
+    debug_assert_eq!(data.len() + 8, mdat_start);
+    data.extend(mdat);
+    data
+}
+
+fn add_audio_tag(
+    path: &Path,
+    tag_type: lofty::tag::TagType,
+    entries: &[(&str, &str)],
+    picture: bool,
+) {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::picture::{MimeType, Picture};
+    use lofty::tag::{ItemKey, Tag};
+    let mut file = lofty::read_from_path(path).expect("read synthetic audio base");
+    let mut tag = Tag::new(tag_type);
+    for (key, value) in entries {
+        tag.insert_text(ItemKey::from_key(tag_type, key), (*value).to_string());
+    }
+    if picture {
+        tag.push_picture(Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(MimeType::Jpeg),
+            Some("synthetic cover".to_string()),
+            b"\xff\xd8fake-cover\xff\xd9".to_vec(),
+        ));
+    }
+    file.insert_tag(tag);
+    file.save_to_path(path, lofty::config::WriteOptions::default())
+        .expect("write synthetic audio tag");
+}
+
+fn synthetic_mp3(path: &Path) {
+    let mut frames = vec![0; 834];
+    frames[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    frames[417..421].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    fs::write(path, frames).expect("write synthetic MP3 frames");
+    add_audio_tag(
+        path,
+        lofty::tag::TagType::Id3v2,
+        &[
+            ("TPE1", "Synthetic Artist"),
+            ("TSSE", "Synthetic Encoder"),
+            ("COMM", "Synthetic Comment"),
+        ],
+        true,
+    );
+}
+
+fn synthetic_flac(path: &Path) {
+    let mut data = b"fLaC".to_vec();
+    data.extend_from_slice(&[0, 0, 0, 34]);
+    data.extend_from_slice(&[0; 34]);
+    data.extend_from_slice(&[0x81, 0, 0, 8]);
+    data.extend_from_slice(&[0; 8]);
+    data.extend_from_slice(&[0xff, 0xf8, 0x00, 0x00]);
+    fs::write(path, data).expect("write synthetic FLAC");
+    add_audio_tag(
+        path,
+        lofty::tag::TagType::VorbisComments,
+        &[
+            ("ARTIST", "Synthetic FLAC Artist"),
+            ("COMMENT", "Synthetic FLAC Comment"),
+        ],
+        false,
+    );
+}
+
+fn synthetic_wav(path: &Path) {
+    let mut chunks = Vec::new();
+    chunks.extend_from_slice(b"fmt ");
+    chunks.extend_from_slice(&16u32.to_le_bytes());
+    chunks.extend_from_slice(&1u16.to_le_bytes());
+    chunks.extend_from_slice(&1u16.to_le_bytes());
+    chunks.extend_from_slice(&8000u32.to_le_bytes());
+    chunks.extend_from_slice(&8000u32.to_le_bytes());
+    chunks.extend_from_slice(&1u16.to_le_bytes());
+    chunks.extend_from_slice(&8u16.to_le_bytes());
+    chunks.extend_from_slice(b"data");
+    chunks.extend_from_slice(&4u32.to_le_bytes());
+    chunks.extend_from_slice(&[0; 4]);
+    let mut riff = b"WAVE".to_vec();
+    riff.extend(chunks);
+    let mut data = b"RIFF".to_vec();
+    data.extend_from_slice(&(riff.len() as u32).to_le_bytes());
+    data.extend(riff);
+    fs::write(path, data).expect("write synthetic WAV");
+    add_audio_tag(
+        path,
+        lofty::tag::TagType::RiffInfo,
+        &[
+            ("INAM", "Synthetic WAV Title"),
+            ("ICMT", "Synthetic WAV Comment"),
+        ],
+        false,
+    );
+}
+
 /// Builds a minimal valid 1x1 JPEG byte vector.
 fn minimal_jpeg_bytes() -> Vec<u8> {
     vec![
         // SOI
-        0xFF, 0xD8,
-        // APP0 (JFIF)
+        0xFF, 0xD8, // APP0 (JFIF)
         0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00,
-        0x48, 0x00, 0x00,
-        // DQT (table 0, all 1s)
-        0xFF, 0xDB, 0x00, 0x43, 0x00,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x48, 0x00, 0x00, // DQT (table 0, all 1s)
+        0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
         // SOF0 (1x1 grayscale, 8-bit)
         0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
         // DHT (minimal DC table 0: 1 symbol of length 1 -> code 0 => value 0)
-        0xFF, 0xC4, 0x00, 0x14, 0x00,
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-        // SOS
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // SOS
         0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
         // Entropy-coded data (1 byte)
-        0x00,
-        // EOI
+        0x00, // EOI
         0xFF, 0xD9,
     ]
 }
@@ -95,14 +299,13 @@ fn create_dirty_jpeg(path: &Path) {
     jpeg.set_exif(Some(Bytes::from(exif)));
     jpeg.segments_mut().insert(
         1,
-        JpegSegment::new_with_contents(
-            markers::COM,
-            Bytes::from_static(b"Taken by Alice at home"),
-        ),
+        JpegSegment::new_with_contents(markers::COM, Bytes::from_static(b"Taken by Alice at home")),
     );
 
     let mut out = Vec::new();
-    jpeg.encoder().write_to(&mut out).expect("encode dirty JPEG");
+    jpeg.encoder()
+        .write_to(&mut out)
+        .expect("encode dirty JPEG");
     fs::write(path, out).expect("write dirty JPEG");
 }
 
@@ -526,9 +729,7 @@ fn test_docx_and_odt_clean() {
     {
         let file = File::open(&docx_clean.output_path).expect("open cleaned DOCX");
         let mut archive = ZipArchive::new(file).expect("open cleaned DOCX zip");
-        assert!(archive
-            .by_name("docProps/thumbnail.jpeg")
-            .is_err());
+        assert!(archive.by_name("docProps/thumbnail.jpeg").is_err());
         let mut doc_xml = String::new();
         archive
             .by_name("word/document.xml")
@@ -698,14 +899,13 @@ fn create_selective_dirty_jpeg(path: &Path) {
     jpeg.set_exif(Some(Bytes::from(exif)));
     jpeg.segments_mut().insert(
         1,
-        JpegSegment::new_with_contents(
-            markers::COM,
-            Bytes::from_static(b"Taken by Alice at home"),
-        ),
+        JpegSegment::new_with_contents(markers::COM, Bytes::from_static(b"Taken by Alice at home")),
     );
 
     let mut out = Vec::new();
-    jpeg.encoder().write_to(&mut out).expect("encode dirty JPEG");
+    jpeg.encoder()
+        .write_to(&mut out)
+        .expect("encode dirty JPEG");
     fs::write(path, out).expect("write dirty JPEG");
 }
 
@@ -881,10 +1081,7 @@ fn test_jpeg_selective_keep_exif_and_comment() {
         .iter()
         .map(|e| e.key.as_str())
         .collect();
-    assert_eq!(
-        dry_remaining,
-        HashSet::from(["EXIF:Make", "JPEG:Comment"])
-    );
+    assert_eq!(dry_remaining, HashSet::from(["EXIF:Make", "JPEG:Comment"]));
     assert!(!dry_report.output_path.exists());
 
     // Real clean preserves EXIF:Make and JPEG:Comment, strips Model, Software, Orientation
@@ -974,7 +1171,8 @@ fn test_pdf_selective_keep_info_and_xmp() {
             .map(String::from)
             .collect(),
     };
-    let report_both = clean_file(&input, tmp.path(), &registry, &opts_both).expect("clean PDF both");
+    let report_both =
+        clean_file(&input, tmp.path(), &registry, &opts_both).expect("clean PDF both");
     Document::load(&report_both.output_path).expect("cleaned PDF must load");
     let after_both = inspect_file(&report_both.output_path, &registry).expect("inspect PDF both");
     assert!(after_both
@@ -1042,10 +1240,7 @@ fn test_office_and_odf_selective_keep() {
         .iter()
         .any(|e| e.key == "docProps:thumbnail"));
     assert!(!docx_after.entries.iter().any(|e| e.key == "core:creator"));
-    assert!(!docx_after
-        .entries
-        .iter()
-        .any(|e| e.key.starts_with("app:")));
+    assert!(!docx_after.entries.iter().any(|e| e.key.starts_with("app:")));
 
     // ODT: keep meta:title
     let odt_in = tmp.path().join("selective.odt");
@@ -1102,7 +1297,8 @@ fn test_cli_clean_with_keep_flag() {
         .iter()
         .any(|e| e.key == "PDF:XMP_Metadata"));
 
-    let jpg_after = inspect_file(&out_dir.join("pic.jpg"), &registry).expect("inspect cleaned JPEG");
+    let jpg_after =
+        inspect_file(&out_dir.join("pic.jpg"), &registry).expect("inspect cleaned JPEG");
     assert!(jpg_after
         .entries
         .iter()
@@ -1110,4 +1306,387 @@ fn test_cli_clean_with_keep_flag() {
     assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Make"));
     assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Model"));
     assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Software"));
+}
+
+#[test]
+fn test_audio_mp3_flac_wav_clean_and_selective_keep() {
+    use lofty::tag::TagType;
+    let tmp = TempDir::new().expect("tempdir");
+    let registry = HandlerRegistry::with_default_handlers();
+    let mp3 = tmp.path().join("dirty.mp3");
+    synthetic_mp3(&mp3);
+    let before = inspect_file(&mp3, &registry).expect("inspect MP3");
+    for key in [
+        "ID3v2:TrackArtist",
+        "ID3v2:EncoderSettings",
+        "ID3v2:Comment",
+        "ID3v2:Picture:CoverFront",
+    ] {
+        assert!(
+            before.entries.iter().any(|entry| entry.key == key),
+            "missing {key}: {:?}",
+            before.entries
+        );
+    }
+    let full = clean_file(
+        &mp3,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("mp3-full"), &[]),
+    )
+    .expect("clean MP3");
+    let full_after = inspect_file(&full.output_path, &registry).expect("inspect cleaned MP3");
+    assert!(full_after.entries.is_empty(), "{:?}", full_after.entries);
+    let selective = clean_file(
+        &mp3,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("mp3-selective"), &["ID3v2:TrackArtist"]),
+    )
+    .expect("selectively clean MP3");
+    let after = inspect_file(&selective.output_path, &registry).expect("inspect selective MP3");
+    assert_eq!(
+        after
+            .entries
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["ID3v2:TrackArtist"]
+    );
+
+    let flac = tmp.path().join("dirty.flac");
+    synthetic_flac(&flac);
+    let flac_before = inspect_file(&flac, &registry).expect("inspect FLAC");
+    assert!(flac_before
+        .entries
+        .iter()
+        .any(|entry| entry.key.starts_with("Vorbis:")));
+    let flac_clean = clean_file(
+        &flac,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("flac-clean"), &[]),
+    )
+    .expect("clean FLAC");
+    assert!(inspect_file(&flac_clean.output_path, &registry)
+        .expect("inspect cleaned FLAC")
+        .entries
+        .is_empty());
+    let _ = TagType::VorbisComments;
+
+    let wav = tmp.path().join("dirty.wav");
+    synthetic_wav(&wav);
+    let wav_before = inspect_file(&wav, &registry).expect("inspect WAV");
+    assert!(
+        wav_before
+            .entries
+            .iter()
+            .any(|entry| entry.key.starts_with("RIFF:")),
+        "{:?}",
+        wav_before.entries
+    );
+    let wav_clean = clean_file(
+        &wav,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("wav-clean"), &[]),
+    )
+    .expect("clean WAV");
+    assert!(inspect_file(&wav_clean.output_path, &registry)
+        .expect("inspect cleaned WAV")
+        .entries
+        .is_empty());
+}
+
+fn synthetic_video(brand: &[u8; 4]) -> Vec<u8> {
+    let mut ftyp_payload = brand.to_vec();
+    ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(brand);
+    let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+    let mut mvhd_body = vec![0; 4];
+    mvhd_body.extend_from_slice(&100u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&200u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&1000u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&[0; 80]);
+    let mvhd = mp4_box(b"mvhd", &mvhd_body);
+    let mut xyz_payload = vec![0; 8];
+    xyz_payload.extend_from_slice(b"+41.0082+028.9784/");
+    let xyz = mp4_box(b"\xa9xyz", &xyz_payload);
+    let mut too_payload = vec![0; 8];
+    too_payload.extend_from_slice(b"Synthetic Encoder\0");
+    let too = mp4_box(b"\xa9too", &too_payload);
+    let mut udta_payload = xyz;
+    udta_payload.extend(too);
+    let udta = mp4_box(b"udta", &udta_payload);
+    let mut stco_payload = vec![0; 4];
+    stco_payload.extend_from_slice(&1u32.to_be_bytes());
+    stco_payload.extend_from_slice(&0u32.to_be_bytes());
+    let stco = mp4_box(b"stco", &stco_payload);
+    let stbl = mp4_box(b"stbl", &stco);
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &minf);
+    let trak = mp4_box(b"trak", &mdia);
+    let mut moov_payload = mvhd;
+    moov_payload.extend(trak);
+    moov_payload.extend(udta);
+    let moov = mp4_box(b"moov", &moov_payload);
+    let mut uuid_payload = vec![
+        0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf,
+        0xac,
+    ];
+    uuid_payload.extend_from_slice(b"<x:xmpmeta>SENSITIVE_XMP</x:xmpmeta>");
+    let uuid = mp4_box(b"uuid", &uuid_payload);
+    let payload = b"VIDEO_FRAME_DATA";
+    let mdat = mp4_box(b"mdat", payload);
+    let mdat_offset = ftyp.len() + moov.len() + uuid.len() + 8;
+    let mut data = ftyp;
+    let moov_start = data.len();
+    data.extend(moov);
+    // stco is the only four byte zero placeholder in this constructed moov at the end of stco.
+    let marker = data
+        .windows(4)
+        .position(|window| window == b"stco")
+        .expect("stco marker");
+    data[marker + 12..marker + 16].copy_from_slice(&(mdat_offset as u32).to_be_bytes());
+    let _ = moov_start;
+    data.extend(uuid);
+    data.extend(mdat);
+    data
+}
+
+fn stco_offset(data: &[u8]) -> u32 {
+    let marker = data
+        .windows(4)
+        .position(|window| window == b"stco")
+        .expect("stco marker");
+    u32::from_be_bytes(
+        data[marker + 12..marker + 16]
+            .try_into()
+            .expect("stco offset"),
+    )
+}
+
+#[test]
+fn test_video_mp4_mov_clean_and_stco_integrity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let registry = HandlerRegistry::with_default_handlers();
+    let mp4 = tmp.path().join("video.mp4");
+    fs::write(&mp4, synthetic_video(b"isom")).expect("write MP4");
+    let before = inspect_file(&mp4, &registry).expect("inspect MP4");
+    assert_eq!(before.format, FormatKind::Mp4);
+    for key in [
+        "MP4:GPS:xyz",
+        "MP4:udta:�too",
+        "MP4:mvhd:creation_time",
+        "MP4:mvhd:modification_time",
+        "MP4:XMP",
+    ] {
+        assert!(
+            before.entries.iter().any(|entry| entry.key == key),
+            "missing {key}: {:?}",
+            before.entries
+        );
+    }
+    let source_bytes = fs::read(&mp4).unwrap();
+    let original_offset = stco_offset(&source_bytes) as usize;
+    assert_eq!(
+        &source_bytes[original_offset..original_offset + 16],
+        b"VIDEO_FRAME_DATA"
+    );
+    let cleaned = clean_file(
+        &mp4,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("mp4-clean"), &[]),
+    )
+    .expect("clean MP4");
+    let after_bytes = fs::read(&cleaned.output_path).unwrap();
+    assert!(inspect_file(&cleaned.output_path, &registry)
+        .expect("inspect cleaned MP4")
+        .entries
+        .is_empty());
+    let cleaned_offset = stco_offset(&after_bytes) as usize;
+    assert_eq!(
+        cleaned_offset,
+        original_offset - (source_bytes.len() - after_bytes.len()),
+        "original={original_offset} cleaned={cleaned_offset} source={} output={}",
+        source_bytes.len(),
+        after_bytes.len()
+    );
+    assert_eq!(
+        &after_bytes[cleaned_offset..cleaned_offset + 16],
+        b"VIDEO_FRAME_DATA"
+    );
+
+    let mov = tmp.path().join("video.mov");
+    fs::write(&mov, synthetic_video(b"qt  ")).expect("write MOV");
+    let mov_before = inspect_file(&mov, &registry).expect("inspect MOV");
+    assert_eq!(mov_before.format, FormatKind::Mov);
+    let mov_clean = clean_file(
+        &mov,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("mov-clean"), &["MP4:udta:�too"]),
+    )
+    .expect("selectively clean MOV");
+    let mov_after = inspect_file(&mov_clean.output_path, &registry).expect("inspect selective MOV");
+    assert_eq!(
+        mov_after
+            .entries
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["MP4:udta:�too"]
+    );
+}
+
+#[test]
+fn test_svg_clean_and_selective_keep() {
+    let tmp = TempDir::new().expect("tempdir");
+    let registry = HandlerRegistry::with_default_handlers();
+    let input = tmp.path().join("dirty.svg");
+    fs::write(&input, r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" xmlns:rdf="urn:rdf" xmlns:cc="urn:cc" xmlns:dc="urn:dc" xmlns:inkscape="urn:inkscape" xmlns:sodipodi="urn:sodipodi" inkscape:version="1.3" sodipodi:docname="secret.svg"><metadata><rdf:RDF><cc:Work><dc:creator>Alice</dc:creator><dc:title>Logo</dc:title></cc:Work></rdf:RDF></metadata><sodipodi:namedview id="base"/><!-- private note --><rect width="100" height="100" fill="red"/></svg>"#).expect("write SVG");
+    let before = inspect_file(&input, &registry).expect("inspect SVG");
+    for key in [
+        "SVG:dc:creator",
+        "SVG:dc:title",
+        "SVG:sodipodi:namedview",
+        "SVG:attr:inkscape:version",
+        "SVG:attr:sodipodi:docname",
+        "SVG:Comment",
+    ] {
+        assert!(
+            before.entries.iter().any(|entry| entry.key == key),
+            "missing {key}: {:?}",
+            before.entries
+        );
+    }
+    let clean = clean_file(
+        &input,
+        tmp.path(),
+        &registry,
+        &clean_opts(&tmp.path().join("svg-clean"), &[]),
+    )
+    .expect("clean SVG");
+    let clean_text = fs::read_to_string(&clean.output_path).unwrap();
+    assert!(clean_text.contains("<rect") && clean_text.contains("fill=\"red\""));
+    assert!(
+        !clean_text.contains("private note")
+            && !clean_text.contains("sodipodi:")
+            && !clean_text.contains("inkscape:")
+            && !clean_text.contains("<metadata")
+    );
+    assert!(inspect_file(&clean.output_path, &registry)
+        .expect("inspect cleaned SVG")
+        .entries
+        .is_empty());
+
+    let selective = clean_file(
+        &input,
+        tmp.path(),
+        &registry,
+        &clean_opts(
+            &tmp.path().join("svg-selective"),
+            &["SVG:Comment", "SVG:attr:inkscape:version"],
+        ),
+    )
+    .expect("selectively clean SVG");
+    let selective_text = fs::read_to_string(&selective.output_path).unwrap();
+    assert!(
+        selective_text.contains("private note")
+            && selective_text.contains("inkscape:version=\"1.3\"")
+    );
+    assert!(!selective_text.contains("sodipodi:") && !selective_text.contains("<metadata"));
+}
+
+#[test]
+fn test_heic_and_avif_clean_and_iloc_integrity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let registry = HandlerRegistry::with_default_handlers();
+    for (name, brand, format) in [
+        ("test.heic", b"heic", FormatKind::Heic),
+        ("test.avif", b"avif", FormatKind::Avif),
+    ] {
+        let input = tmp.path().join(name);
+        fs::write(&input, heif_fixture(brand)).expect("write HEIF fixture");
+        let before = inspect_file(&input, &registry).expect("inspect HEIF");
+        assert_eq!(before.format, format);
+        assert!(
+            before.entries.iter().any(|entry| entry.key == "EXIF:Make"),
+            "{:?}",
+            before.entries
+        );
+        assert!(before.entries.iter().any(|entry| entry.key == "XMP:Packet"));
+        let cleaned = clean_file(
+            &input,
+            tmp.path(),
+            &registry,
+            &clean_opts(&tmp.path().join(format!("{name}-clean")), &[]),
+        )
+        .expect("clean HEIF");
+        let bytes = fs::read(&cleaned.output_path).unwrap();
+        assert!(inspect_file(&cleaned.output_path, &registry)
+            .expect("inspect cleaned HEIF")
+            .entries
+            .is_empty());
+        assert!(!bytes
+            .windows(b"SecretCam".len())
+            .any(|window| window == b"SecretCam"));
+        assert!(!bytes
+            .windows(b"SENSITIVE_XMP_PACKET".len())
+            .any(|window| window == b"SENSITIVE_XMP_PACKET"));
+        let image_offset = heif_image_offset(&bytes);
+        assert_eq!(
+            &bytes[image_offset..image_offset + 18],
+            b"IMAGE_PAYLOAD_1234"
+        );
+
+        let selective = clean_file(
+            &input,
+            tmp.path(),
+            &registry,
+            &clean_opts(
+                &tmp.path().join(format!("{name}-selective")),
+                &["XMP:Packet"],
+            ),
+        )
+        .expect("selectively clean HEIF");
+        let selective_bytes = fs::read(&selective.output_path).unwrap();
+        let selective_entries =
+            inspect_file(&selective.output_path, &registry).expect("inspect selective HEIF");
+        assert!(selective_entries
+            .entries
+            .iter()
+            .any(|entry| entry.key == "XMP:Packet"));
+        assert!(!selective_entries
+            .entries
+            .iter()
+            .any(|entry| entry.key.starts_with("EXIF:")));
+        assert!(!selective_bytes
+            .windows(b"SecretCam".len())
+            .any(|window| window == b"SecretCam"));
+    }
+}
+
+fn heif_image_offset(data: &[u8]) -> usize {
+    let marker = data
+        .windows(4)
+        .position(|window| window == b"iloc")
+        .expect("iloc marker");
+    let count_pos = marker + 4 + 4 + 2;
+    let count = u16::from_be_bytes(data[count_pos..count_pos + 2].try_into().unwrap());
+    let mut cursor = count_pos + 2;
+    for _ in 0..count {
+        let id = u16::from_be_bytes(data[cursor..cursor + 2].try_into().unwrap());
+        cursor += 2 + 2;
+        let extents = u16::from_be_bytes(data[cursor..cursor + 2].try_into().unwrap());
+        cursor += 2;
+        let offset = u32::from_be_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 8;
+        if id == 1 && extents == 1 {
+            return offset;
+        }
+    }
+    panic!("image iloc entry missing")
 }
