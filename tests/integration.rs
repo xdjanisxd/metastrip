@@ -7,6 +7,7 @@ use metastrip::core::handler::HandlerRegistry;
 use metastrip::core::model::{CleanMode, CleanOptions, FormatKind, RiskLevel};
 use metastrip::core::scanner::{clean_file, inspect_file};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -317,6 +318,7 @@ fn test_jpeg_exif_comment_and_orientation_clean() {
         output_dir: Some(out_keep.clone()),
         keep_orientation: true,
         dry_run: false,
+        ..Default::default()
     };
     let clean_report = clean_file(&input, tmp.path(), &registry, &opts_keep).expect("clean JPEG");
     assert_eq!(fs::read(&input).expect("re-read original"), original_bytes);
@@ -341,6 +343,7 @@ fn test_jpeg_exif_comment_and_orientation_clean() {
         output_dir: Some(out_strip),
         keep_orientation: false,
         dry_run: false,
+        ..Default::default()
     };
     let strip_report =
         clean_file(&input, tmp.path(), &registry, &opts_strip).expect("clean JPEG strip");
@@ -372,6 +375,7 @@ fn test_png_text_and_time_clean() {
         output_dir: Some(out_dir),
         keep_orientation: true,
         dry_run: false,
+        ..Default::default()
     };
     let clean_report = clean_file(&input, tmp.path(), &registry, &opts).expect("clean PNG");
     let cleaned_bytes = fs::read(&clean_report.output_path).expect("read cleaned PNG");
@@ -409,6 +413,7 @@ fn test_pdf_info_xmp_and_incremental_warning() {
         output_dir: Some(out_dir),
         keep_orientation: true,
         dry_run: false,
+        ..Default::default()
     };
     let clean_report = clean_file(&input, tmp.path(), &registry, &opts).expect("clean PDF");
     Document::load(&clean_report.output_path).expect("cleaned PDF must load cleanly");
@@ -475,6 +480,7 @@ fn test_pdf_info_xmp_and_incremental_warning() {
             output_dir: Some(crs_out),
             keep_orientation: true,
             dry_run: false,
+            ..Default::default()
         },
     )
     .expect("clean CRS PDF must succeed without Invalid file trailer");
@@ -514,6 +520,7 @@ fn test_docx_and_odt_clean() {
         output_dir: Some(out_dir.clone()),
         keep_orientation: true,
         dry_run: false,
+        ..Default::default()
     };
     let docx_clean = clean_file(&docx_in, tmp.path(), &registry, &opts).expect("clean DOCX");
     {
@@ -627,4 +634,480 @@ fn test_cli_scan_clean_verify_and_dry_run() {
         .arg(&out_dir)
         .assert()
         .code(0);
+}
+
+/// Builds a little-endian TIFF/EXIF block containing Make, Model, Orientation, and Software.
+fn build_multi_tag_exif(make: &str, model: &str, software: &str, orientation: u16) -> Vec<u8> {
+    let mut make_bytes = make.as_bytes().to_vec();
+    make_bytes.push(0);
+    let mut model_bytes = model.as_bytes().to_vec();
+    model_bytes.push(0);
+    let mut software_bytes = software.as_bytes().to_vec();
+    software_bytes.push(0);
+
+    let mut buf = Vec::new();
+    // TIFF header: little-endian ("II"), magic 42, IFD0 offset 8
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    // IFD0: 4 entries (sorted by tag ascending: 0x010F, 0x0110, 0x0112, 0x0131)
+    buf.extend_from_slice(&4u16.to_le_bytes());
+
+    let mut extra = Vec::new();
+    let base_offset: u32 = 8 + 2 + (4 * 12) + 4;
+
+    let mut write_ascii = |buf: &mut Vec<u8>, tag: u16, value: &[u8]| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        if value.len() <= 4 {
+            let mut inline = [0u8; 4];
+            inline[..value.len()].copy_from_slice(value);
+            buf.extend_from_slice(&inline);
+        } else {
+            let offset = base_offset + extra.len() as u32;
+            buf.extend_from_slice(&offset.to_le_bytes());
+            extra.extend_from_slice(value);
+            if extra.len() % 2 != 0 {
+                extra.push(0);
+            }
+        }
+    };
+
+    write_ascii(&mut buf, 0x010F, &make_bytes);
+    write_ascii(&mut buf, 0x0110, &model_bytes);
+
+    // Orientation (0x0112), type=3 (SHORT), count=1
+    buf.extend_from_slice(&0x0112u16.to_le_bytes());
+    buf.extend_from_slice(&3u16.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&orientation.to_le_bytes());
+    buf.extend_from_slice(&[0u8, 0u8]);
+
+    write_ascii(&mut buf, 0x0131, &software_bytes);
+
+    // Next IFD offset: 0 (none)
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&extra);
+    buf
+}
+
+fn create_selective_dirty_jpeg(path: &Path) {
+    let mut jpeg = Jpeg::from_bytes(Bytes::from(minimal_jpeg_bytes())).expect("parse base JPEG");
+    let exif = build_multi_tag_exif("SecretCam", "ModelX", "PhotoApp 1.0", 6);
+    jpeg.set_exif(Some(Bytes::from(exif)));
+    jpeg.segments_mut().insert(
+        1,
+        JpegSegment::new_with_contents(
+            markers::COM,
+            Bytes::from_static(b"Taken by Alice at home"),
+        ),
+    );
+
+    let mut out = Vec::new();
+    jpeg.encoder().write_to(&mut out).expect("encode dirty JPEG");
+    fs::write(path, out).expect("write dirty JPEG");
+}
+
+fn create_selective_dirty_png(path: &Path) {
+    let mut png = Png::from_bytes(Bytes::from(minimal_png_bytes())).expect("parse base PNG");
+    let insert_pos = png.chunks().len().saturating_sub(1);
+    png.chunks_mut().insert(
+        insert_pos,
+        PngChunk::new(*b"tEXt", Bytes::from_static(b"Author\0Jane Doe")),
+    );
+    png.chunks_mut().insert(
+        insert_pos + 1,
+        PngChunk::new(*b"tEXt", Bytes::from_static(b"Software\0SecretEditor")),
+    );
+    png.chunks_mut().insert(
+        insert_pos + 2,
+        PngChunk::new(
+            *b"tIME",
+            Bytes::from_static(&[0x07, 0xE8, 0x05, 0x0C, 0x0E, 0x1E, 0x00]),
+        ),
+    );
+
+    let mut out = Vec::new();
+    png.encoder().write_to(&mut out).expect("encode dirty PNG");
+    fs::write(path, out).expect("write dirty PNG");
+}
+
+fn create_selective_dirty_pdf(path: &Path) {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+
+    let xmp_bytes = b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'><dc:creator>John Secret</dc:creator></x:xmpmeta><?xpacket end='w'?>".to_vec();
+    let xmp_stream = Stream::new(
+        dictionary! {
+            "Type" => "Metadata",
+            "Subtype" => "XML",
+        },
+        xmp_bytes,
+    );
+    let xmp_id = doc.add_object(xmp_stream);
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Metadata" => xmp_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let info_id = doc.add_object(dictionary! {
+        "Title" => Object::string_literal("Public Report"),
+        "Author" => Object::string_literal("John Secret"),
+        "Producer" => Object::string_literal("PDFGen"),
+    });
+    doc.trailer.set("Info", info_id);
+
+    doc.save(path).expect("save selective dirty PDF");
+}
+
+fn create_selective_dirty_docx(path: &Path) {
+    let file = File::create(path).expect("create docx file");
+    let mut zip = ZipWriter::new(file);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("[Content_Types].xml", deflated)
+        .expect("start content types");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#,
+    )
+    .expect("write content types");
+
+    zip.start_file("word/document.xml", deflated)
+        .expect("start document.xml");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello world</w:t></w:r></w:p></w:body></w:document>"#,
+    )
+    .expect("write document.xml");
+
+    zip.start_file("docProps/core.xml", deflated)
+        .expect("start core.xml");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Public Spec</dc:title><dc:creator>Alice</dc:creator><cp:lastModifiedBy>Bob</cp:lastModifiedBy></cp:coreProperties>"#,
+    )
+    .expect("write core.xml");
+
+    zip.start_file("docProps/app.xml", deflated)
+        .expect("start app.xml");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>Acme Corp</Company><Application>Word</Application></Properties>"#,
+    )
+    .expect("write app.xml");
+
+    zip.start_file("docProps/thumbnail.jpeg", deflated)
+        .expect("start thumbnail");
+    zip.write_all(&minimal_jpeg_bytes())
+        .expect("write thumbnail");
+
+    zip.finish().expect("finish docx zip");
+}
+
+fn create_selective_dirty_odt(path: &Path) {
+    let file = File::create(path).expect("create odt file");
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).expect("start mimetype");
+    zip.write_all(b"application/vnd.oasis.opendocument.text")
+        .expect("write mimetype");
+
+    zip.start_file("content.xml", deflated)
+        .expect("start content.xml");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:body><office:text><text:p>ODT body</text:p></office:text></office:body></office:document-content>"#,
+    )
+    .expect("write content.xml");
+
+    zip.start_file("meta.xml", deflated)
+        .expect("start meta.xml");
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"><office:meta><dc:title>ODT Title</dc:title><meta:initial-creator>Charlie</meta:initial-creator><dc:creator>Dana</dc:creator></office:meta></office:document-meta>"#,
+    )
+    .expect("write meta.xml");
+
+    zip.finish().expect("finish odt zip");
+}
+
+#[test]
+fn test_jpeg_selective_keep_exif_and_comment() {
+    let tmp = TempDir::new().expect("tempdir");
+    let input = tmp.path().join("selective.jpg");
+    create_selective_dirty_jpeg(&input);
+
+    let registry = HandlerRegistry::with_default_handlers();
+    let before = inspect_file(&input, &registry).expect("inspect dirty JPEG");
+    assert!(before.entries.iter().any(|e| e.key == "EXIF:Make"));
+    assert!(before.entries.iter().any(|e| e.key == "EXIF:Model"));
+    assert!(before.entries.iter().any(|e| e.key == "EXIF:Software"));
+    assert!(before.entries.iter().any(|e| e.key == "EXIF:Orientation"));
+    assert!(before.entries.iter().any(|e| e.key == "JPEG:Comment"));
+
+    let keep_keys: HashSet<String> = ["EXIF:Make", "JPEG:Comment"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    // Dry run reports exact removed_count and remaining_entries
+    let dry_out = tmp.path().join("dry");
+    let dry_opts = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(dry_out.clone()),
+        keep_orientation: false,
+        dry_run: true,
+        keep_keys: keep_keys.clone(),
+    };
+    let dry_report = clean_file(&input, tmp.path(), &registry, &dry_opts).expect("dry run JPEG");
+    assert!(dry_report.dry_run);
+    assert_eq!(dry_report.removed_count, 3);
+    let dry_remaining: HashSet<&str> = dry_report
+        .remaining_entries
+        .iter()
+        .map(|e| e.key.as_str())
+        .collect();
+    assert_eq!(
+        dry_remaining,
+        HashSet::from(["EXIF:Make", "JPEG:Comment"])
+    );
+    assert!(!dry_report.output_path.exists());
+
+    // Real clean preserves EXIF:Make and JPEG:Comment, strips Model, Software, Orientation
+    let out_dir = tmp.path().join("cleaned");
+    let opts = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(out_dir),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys,
+    };
+    let clean_report = clean_file(&input, tmp.path(), &registry, &opts).expect("clean JPEG");
+    let cleaned_bytes = fs::read(&clean_report.output_path).expect("read cleaned JPEG");
+    Jpeg::from_bytes(Bytes::from(cleaned_bytes)).expect("cleaned JPEG must be valid");
+
+    let after = inspect_file(&clean_report.output_path, &registry).expect("inspect cleaned JPEG");
+    assert!(after
+        .entries
+        .iter()
+        .any(|e| e.key == "EXIF:Make" && e.value.contains("SecretCam")));
+    assert!(after
+        .entries
+        .iter()
+        .any(|e| e.key == "JPEG:Comment" && e.value.contains("Taken by Alice at home")));
+    assert!(!after.entries.iter().any(|e| e.key == "EXIF:Model"));
+    assert!(!after.entries.iter().any(|e| e.key == "EXIF:Software"));
+    assert!(!after.entries.iter().any(|e| e.key == "EXIF:Orientation"));
+}
+
+#[test]
+fn test_png_selective_keep_text_and_time() {
+    let tmp = TempDir::new().expect("tempdir");
+    let input = tmp.path().join("selective.png");
+    create_selective_dirty_png(&input);
+
+    let registry = HandlerRegistry::with_default_handlers();
+    let before = inspect_file(&input, &registry).expect("inspect dirty PNG");
+    assert!(before.entries.iter().any(|e| e.key == "PNG:tEXt:Author"));
+    assert!(before.entries.iter().any(|e| e.key == "PNG:tEXt:Software"));
+    assert!(before.entries.iter().any(|e| e.key == "PNG:tIME"));
+
+    let keep_keys: HashSet<String> = ["PNG:tEXt:Author", "PNG:tIME"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let opts = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(tmp.path().join("out")),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys,
+    };
+    let clean_report = clean_file(&input, tmp.path(), &registry, &opts).expect("clean PNG");
+    let cleaned_bytes = fs::read(&clean_report.output_path).expect("read cleaned PNG");
+    Png::from_bytes(Bytes::from(cleaned_bytes)).expect("cleaned PNG must be valid");
+
+    let after = inspect_file(&clean_report.output_path, &registry).expect("inspect cleaned PNG");
+    assert!(after
+        .entries
+        .iter()
+        .any(|e| e.key == "PNG:tEXt:Author" && e.value.contains("Jane Doe")));
+    assert!(after.entries.iter().any(|e| e.key == "PNG:tIME"));
+    assert!(!after.entries.iter().any(|e| e.key == "PNG:tEXt:Software"));
+}
+
+#[test]
+fn test_pdf_selective_keep_info_and_xmp() {
+    let tmp = TempDir::new().expect("tempdir");
+    let input = tmp.path().join("selective.pdf");
+    create_selective_dirty_pdf(&input);
+
+    let registry = HandlerRegistry::with_default_handlers();
+    let before = inspect_file(&input, &registry).expect("inspect dirty PDF");
+    assert!(before.entries.iter().any(|e| e.key == "PDF:Title"));
+    assert!(before.entries.iter().any(|e| e.key == "PDF:Author"));
+    assert!(before.entries.iter().any(|e| e.key == "PDF:Producer"));
+    assert!(before.entries.iter().any(|e| e.key == "PDF:XMP_Metadata"));
+
+    // Keep PDF:Title and PDF:XMP_Metadata
+    let opts_both = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(tmp.path().join("out_both")),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys: ["PDF:Title", "PDF:XMP_Metadata"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    };
+    let report_both = clean_file(&input, tmp.path(), &registry, &opts_both).expect("clean PDF both");
+    Document::load(&report_both.output_path).expect("cleaned PDF must load");
+    let after_both = inspect_file(&report_both.output_path, &registry).expect("inspect PDF both");
+    assert!(after_both
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:Title" && e.value.contains("Public Report")));
+    assert!(after_both
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:XMP_Metadata"));
+    assert!(!after_both.entries.iter().any(|e| e.key == "PDF:Author"));
+    assert!(!after_both.entries.iter().any(|e| e.key == "PDF:Producer"));
+
+    // Keep ONLY PDF:Title (strip XMP as well)
+    let opts_title_only = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(tmp.path().join("out_title")),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys: ["PDF:Title"].into_iter().map(String::from).collect(),
+    };
+    let report_title =
+        clean_file(&input, tmp.path(), &registry, &opts_title_only).expect("clean PDF title only");
+    Document::load(&report_title.output_path).expect("cleaned PDF must load");
+    let after_title =
+        inspect_file(&report_title.output_path, &registry).expect("inspect PDF title only");
+    assert!(after_title
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:Title" && e.value.contains("Public Report")));
+    assert!(!after_title
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:XMP_Metadata"));
+    assert!(!after_title.entries.iter().any(|e| e.key == "PDF:Author"));
+    assert!(!after_title.entries.iter().any(|e| e.key == "PDF:Producer"));
+}
+
+#[test]
+fn test_office_and_odf_selective_keep() {
+    let tmp = TempDir::new().expect("tempdir");
+    let registry = HandlerRegistry::with_default_handlers();
+
+    // DOCX: keep core:title and docProps:thumbnail
+    let docx_in = tmp.path().join("selective.docx");
+    create_selective_dirty_docx(&docx_in);
+    let docx_opts = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(tmp.path().join("out_docx")),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys: ["core:title", "docProps:thumbnail"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    };
+    let docx_clean = clean_file(&docx_in, tmp.path(), &registry, &docx_opts).expect("clean DOCX");
+    let docx_after = inspect_file(&docx_clean.output_path, &registry).expect("inspect DOCX");
+    assert!(docx_after
+        .entries
+        .iter()
+        .any(|e| e.key == "core:title" && e.value == "Public Spec"));
+    assert!(docx_after
+        .entries
+        .iter()
+        .any(|e| e.key == "docProps:thumbnail"));
+    assert!(!docx_after.entries.iter().any(|e| e.key == "core:creator"));
+    assert!(!docx_after
+        .entries
+        .iter()
+        .any(|e| e.key.starts_with("app:")));
+
+    // ODT: keep meta:title
+    let odt_in = tmp.path().join("selective.odt");
+    create_selective_dirty_odt(&odt_in);
+    let odt_opts = CleanOptions {
+        mode: CleanMode::SafeCopy,
+        output_dir: Some(tmp.path().join("out_odt")),
+        keep_orientation: false,
+        dry_run: false,
+        keep_keys: ["meta:title"].into_iter().map(String::from).collect(),
+    };
+    let odt_clean = clean_file(&odt_in, tmp.path(), &registry, &odt_opts).expect("clean ODT");
+    let odt_after = inspect_file(&odt_clean.output_path, &registry).expect("inspect ODT");
+    assert!(odt_after
+        .entries
+        .iter()
+        .any(|e| e.key == "meta:title" && e.value == "ODT Title"));
+    assert!(!odt_after
+        .entries
+        .iter()
+        .any(|e| e.key == "meta:initial-creator"));
+    assert!(!odt_after.entries.iter().any(|e| e.key == "meta:creator"));
+}
+
+#[test]
+fn test_cli_clean_with_keep_flag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("dirty");
+    fs::create_dir_all(&data_dir).expect("create dirty dir");
+    create_selective_dirty_pdf(&data_dir.join("doc.pdf"));
+    create_selective_dirty_jpeg(&data_dir.join("pic.jpg"));
+
+    let out_dir = tmp.path().join("cleaned");
+    Command::cargo_bin("metastrip")
+        .expect("find metastrip binary")
+        .args(["clean", "--out-dir"])
+        .arg(&out_dir)
+        .args(["--keep", "PDF:Title", "--keep", "JPEG:Comment"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let registry = HandlerRegistry::with_default_handlers();
+
+    let pdf_after = inspect_file(&out_dir.join("doc.pdf"), &registry).expect("inspect cleaned PDF");
+    assert!(pdf_after
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:Title" && e.value.contains("Public Report")));
+    assert!(!pdf_after.entries.iter().any(|e| e.key == "PDF:Author"));
+    assert!(!pdf_after.entries.iter().any(|e| e.key == "PDF:Producer"));
+    assert!(!pdf_after
+        .entries
+        .iter()
+        .any(|e| e.key == "PDF:XMP_Metadata"));
+
+    let jpg_after = inspect_file(&out_dir.join("pic.jpg"), &registry).expect("inspect cleaned JPEG");
+    assert!(jpg_after
+        .entries
+        .iter()
+        .any(|e| e.key == "JPEG:Comment" && e.value.contains("Taken by Alice at home")));
+    assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Make"));
+    assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Model"));
+    assert!(!jpg_after.entries.iter().any(|e| e.key == "EXIF:Software"));
 }

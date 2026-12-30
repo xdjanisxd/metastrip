@@ -96,10 +96,13 @@ impl MetadataHandler for PdfHandler {
         let (before_entries, warnings) = self.inspect(input, format)?;
 
         if opts.dry_run {
-            let removed_count = before_entries.iter().filter(|e| e.will_remove).count();
+            let removed_count = before_entries
+                .iter()
+                .filter(|e| opts.will_remove_entry(e))
+                .count();
             let remaining_entries = before_entries
                 .into_iter()
-                .filter(|e| !e.will_remove)
+                .filter(|e| !opts.will_remove_entry(e))
                 .collect();
             return Ok(CleanReport {
                 input_path: input.to_path_buf(),
@@ -115,20 +118,59 @@ impl MetadataHandler for PdfHandler {
         let mut doc = Document::load(input)
             .map_err(|e| CoreError::ParseError(format!("Failed to load PDF: {e}")))?;
 
-        // Remove /Info from trailer and its indirect object if referenced
-        if let Some(Object::Reference(info_id)) = doc.trailer.remove(b"Info") {
-            doc.objects.remove(&info_id);
-        }
-
-        // Remove /Metadata from root catalog and its indirect object if referenced
-        let mut meta_ref: Option<ObjectId> = None;
-        if let Ok(catalog) = doc.catalog_mut() {
-            if let Some(Object::Reference(id)) = catalog.remove(b"Metadata") {
-                meta_ref = Some(id);
+        // Selectively filter /Info dictionary from trailer
+        let remove_info = match doc.trailer.get_mut(b"Info") {
+            Ok(Object::Reference(info_id)) => {
+                let info_id = *info_id;
+                let should_remove = match doc.objects.get_mut(&info_id) {
+                    Some(Object::Dictionary(dict)) => {
+                        filter_info_dict(dict, opts);
+                        dict.is_empty()
+                    }
+                    _ => true,
+                };
+                if should_remove {
+                    Some(Some(info_id))
+                } else {
+                    None
+                }
+            }
+            Ok(Object::Dictionary(dict)) => {
+                filter_info_dict(dict, opts);
+                if dict.is_empty() {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(info_id_opt) = remove_info {
+            doc.trailer.remove(b"Info");
+            if let Some(info_id) = info_id_opt {
+                doc.objects.remove(&info_id);
             }
         }
-        if let Some(id) = meta_ref {
-            doc.objects.remove(&id);
+
+        // Handle /Metadata (XMP) in root catalog
+        let keep_xmp = opts.should_keep("PDF:XMP_Metadata");
+        let mut kept_meta_id: Option<ObjectId> = None;
+        if keep_xmp {
+            if let Ok(catalog) = doc.catalog() {
+                if let Ok(Object::Reference(id)) = catalog.get(b"Metadata") {
+                    kept_meta_id = Some(*id);
+                }
+            }
+        } else {
+            let mut meta_ref: Option<ObjectId> = None;
+            if let Ok(catalog) = doc.catalog_mut() {
+                if let Some(Object::Reference(id)) = catalog.remove(b"Metadata") {
+                    meta_ref = Some(id);
+                }
+            }
+            if let Some(id) = meta_ref {
+                doc.objects.remove(&id);
+            }
         }
 
         // Remove any remaining orphaned XMP metadata streams (/Type /Metadata, /Subtype /XML)
@@ -136,6 +178,9 @@ impl MetadataHandler for PdfHandler {
             .objects
             .iter()
             .filter_map(|(&id, obj)| {
+                if Some(id) == kept_meta_id {
+                    return None;
+                }
                 if let Object::Stream(stream) = obj {
                     let is_metadata = matches!(
                         stream.dict.get(b"Type").ok().and_then(|o| o.as_name().ok()),
@@ -202,6 +247,22 @@ impl MetadataHandler for PdfHandler {
             warnings,
             dry_run: false,
         })
+    }
+}
+
+fn filter_info_dict(dict: &mut lopdf::Dictionary, opts: &CleanOptions) {
+    let keys_to_remove: Vec<Vec<u8>> = dict
+        .iter()
+        .filter_map(|(k, _)| {
+            if !opts.should_keep(&format!("PDF:{}", decode_pdf_bytes(k))) {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for k in keys_to_remove {
+        dict.remove(&k);
     }
 }
 

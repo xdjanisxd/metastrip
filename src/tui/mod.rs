@@ -251,6 +251,39 @@ impl App {
         self.reset_detail_selection();
     }
 
+    fn is_permanently_preserved(key: &str) -> bool {
+        matches!(key, "ICC:Profile" | "PNG:pHYs")
+    }
+
+    fn toggle_detail_entry(&mut self) {
+        let Some(report_idx) = self.selected_report_idx() else {
+            return;
+        };
+        let detail_idx = self.detail_selected_idx;
+        let Some(report) = self.reports.get_mut(report_idx) else {
+            return;
+        };
+        let Some(entry) = report.entries.get_mut(detail_idx) else {
+            return;
+        };
+
+        if Self::is_permanently_preserved(&entry.key) {
+            self.status_message = format!(
+                "{} is always preserved (structural/color profile)",
+                entry.key
+            );
+            return;
+        }
+
+        entry.will_remove = !entry.will_remove;
+        let state = if entry.will_remove {
+            "REMOVE (-)"
+        } else {
+            "KEEP (=)"
+        };
+        self.status_message = format!("{} -> {state}", entry.key);
+    }
+
     fn toggle_mark(&mut self) {
         if let Some(report_idx) = self.selected_report_idx() {
             if !self.marked.remove(&report_idx) {
@@ -332,13 +365,6 @@ impl App {
             return;
         }
 
-        let opts = CleanOptions {
-            mode: self.clean_mode,
-            output_dir: None,
-            keep_orientation: self.keep_orientation,
-            dry_run: false,
-        };
-
         let mut cleaned_ok = 0usize;
         let mut total_removed = 0usize;
         let mut errors: Vec<String> = Vec::new();
@@ -347,6 +373,24 @@ impl App {
         for idx in targets {
             let Some(report) = self.reports.get(idx) else {
                 continue;
+            };
+            let keep_keys: HashSet<String> = report
+                .entries
+                .iter()
+                .filter(|e| !e.will_remove)
+                .map(|e| e.key.clone())
+                .collect();
+            let keep_orientation = report
+                .entries
+                .iter()
+                .find(|e| e.key == "EXIF:Orientation")
+                .map_or(self.keep_orientation, |e| !e.will_remove);
+            let opts = CleanOptions {
+                mode: self.clean_mode,
+                output_dir: None,
+                keep_orientation,
+                dry_run: false,
+                keep_keys,
             };
             match clean_file(&report.path, &self.root, &self.registry, &opts) {
                 Ok(clean_report) => {
@@ -537,7 +581,10 @@ impl App {
                 self.refresh_path_suggestions();
                 self.input_mode = InputMode::ChangePath;
             }
-            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char(' ') => match self.focus {
+                FocusPane::Inspector => self.toggle_detail_entry(),
+                FocusPane::FileList => self.toggle_mark(),
+            },
             KeyCode::Char('a') => self.toggle_mark_risky(),
             KeyCode::Char('c') => {
                 if self.clean_target_indices().is_empty() {
@@ -562,6 +609,13 @@ impl App {
             }
             KeyCode::Char('o') => {
                 self.keep_orientation = !self.keep_orientation;
+                for report in &mut self.reports {
+                    for entry in &mut report.entries {
+                        if entry.key == "EXIF:Orientation" {
+                            entry.will_remove = !self.keep_orientation;
+                        }
+                    }
+                }
                 let state = if self.keep_orientation {
                     "Keep"
                 } else {
@@ -1043,8 +1097,13 @@ fn draw_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
 
     let title = if total_entries > 0 {
+        let hint = if is_focused {
+            " • Space:keep/remove"
+        } else {
+            ""
+        };
         format!(
-            " {focus_prefix}Metadata Inspector & Diff Preview [{}/{}] ",
+            " {focus_prefix}Metadata Inspector & Diff Preview [{}/{}]{hint} ",
             app.detail_selected_idx + 1,
             total_entries
         )
@@ -1280,7 +1339,14 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(":Mark  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            if app.focus == FocusPane::Inspector {
+                ":keep/remove  "
+            } else {
+                ":mark  "
+            },
+            Style::default().fg(Color::DarkGray),
+        ),
         Span::styled(
             "a",
             Style::default()
@@ -1577,8 +1643,23 @@ fn expand_tilde(input: &str) -> PathBuf {
 }
 
 fn draw_confirm_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let target_count = app.clean_target_indices().len();
-    let popup_area = centered_rect(58, 10, area);
+    let target_indices = app.clean_target_indices();
+    let target_count = target_indices.len();
+    let mut total_remove = 0usize;
+    let mut total_keep = 0usize;
+    for idx in &target_indices {
+        if let Some(report) = app.reports.get(*idx) {
+            for entry in &report.entries {
+                if entry.will_remove {
+                    total_remove += 1;
+                } else {
+                    total_keep += 1;
+                }
+            }
+        }
+    }
+    let modal_height = if total_keep > 0 { 11 } else { 10 };
+    let popup_area = centered_rect(58, modal_height, area);
     frame.render_widget(Clear, popup_area);
 
     let (mode_line, border_color) = match app.clean_mode {
@@ -1612,7 +1693,7 @@ fn draw_confirm_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
         "Strip EXIF Orientation"
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::raw("Clean "),
@@ -1634,6 +1715,26 @@ fn draw_confirm_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
             format!("Options: {orient_str}"),
             Style::default().fg(Color::Cyan),
         )),
+    ];
+
+    if total_keep > 0 {
+        lines.push(Line::from(vec![
+            Span::raw("Fields: "),
+            Span::styled(
+                format!("{total_remove} to remove"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(", "),
+            Span::styled(
+                format!("{total_keep} kept"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    lines.extend([
         Line::from(""),
         Line::from(vec![
             Span::styled(
@@ -1650,7 +1751,7 @@ fn draw_confirm_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-    ];
+    ]);
 
     let modal = Paragraph::new(lines)
         .alignment(ratatui::layout::Alignment::Center)

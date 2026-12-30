@@ -54,10 +54,17 @@ impl MetadataHandler for ImageHandler {
         let (before_entries, mut warnings) = self.inspect(input, format)?;
 
         if opts.dry_run {
-            let removed_count = before_entries.iter().filter(|e| e.will_remove).count();
+            let removed_count = before_entries
+                .iter()
+                .filter(|e| opts.will_remove_entry(e))
+                .count();
             let remaining_entries = before_entries
                 .into_iter()
-                .filter(|e| !e.will_remove)
+                .filter(|e| !opts.will_remove_entry(e))
+                .map(|mut e| {
+                    e.will_remove = false;
+                    e
+                })
                 .collect();
             return Ok(CleanReport {
                 input_path: input.to_path_buf(),
@@ -75,9 +82,9 @@ impl MetadataHandler for ImageHandler {
         let mut out_buf = Vec::with_capacity(bytes.len());
 
         match format {
-            FormatKind::Jpeg => clean_jpeg(bytes, opts.keep_orientation, &mut out_buf)?,
-            FormatKind::Png => clean_png(bytes, &mut out_buf)?,
-            FormatKind::WebP => clean_webp(bytes, &mut out_buf)?,
+            FormatKind::Jpeg => clean_jpeg(bytes, opts, &mut out_buf)?,
+            FormatKind::Png => clean_png(bytes, opts, &mut out_buf)?,
+            FormatKind::WebP => clean_webp(bytes, opts, &mut out_buf)?,
             other => return Err(CoreError::UnsupportedFormat(other.to_string())),
         }
 
@@ -270,24 +277,25 @@ fn inspect_webp(bytes: Bytes) -> Result<(Vec<MetadataEntry>, Vec<String>), CoreE
     Ok((entries, warnings))
 }
 
-fn clean_jpeg(bytes: Bytes, keep_orientation: bool, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
+fn clean_jpeg(bytes: Bytes, opts: &CleanOptions, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
     let mut jpeg =
         Jpeg::from_bytes(bytes).map_err(|e| CoreError::ParseError(format!("JPEG parse: {e}")))?;
 
-    let orientation = if keep_orientation {
-        jpeg.exif().and_then(|raw| extract_orientation(&raw))
-    } else {
-        None
-    };
+    let filtered_exif = jpeg.exif().and_then(|raw| filter_exif_bytes(&raw, opts));
 
-    jpeg.set_exif(None);
-    jpeg.segments_mut()
-        .retain(|seg| !matches!(seg.marker(), markers::APP1 | markers::APP13 | markers::COM));
+    let keep_xmp = opts.should_keep("XMP:Packet");
+    let keep_iptc = opts.should_keep("IPTC:Photoshop/APP13");
+    let keep_comment = opts.should_keep("JPEG:Comment");
 
-    if let Some(ori) = orientation {
-        if (2..=8).contains(&ori) {
-            jpeg.set_exif(Some(Bytes::from(build_minimal_orientation_exif(ori))));
-        }
+    jpeg.segments_mut().retain(|seg| match seg.marker() {
+        markers::APP1 => keep_xmp && seg.contents().starts_with(XMP_HEADER),
+        markers::APP13 => keep_iptc,
+        markers::COM => keep_comment,
+        _ => true,
+    });
+
+    if let Some(exif_bytes) = filtered_exif {
+        jpeg.set_exif(Some(Bytes::from(exif_bytes)));
     }
 
     jpeg.encoder()
@@ -297,17 +305,33 @@ fn clean_jpeg(bytes: Bytes, keep_orientation: bool, out_buf: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-fn clean_png(bytes: Bytes, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
+fn clean_png(bytes: Bytes, opts: &CleanOptions, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
     let mut png =
         Png::from_bytes(bytes).map_err(|e| CoreError::ParseError(format!("PNG parse: {e}")))?;
 
-    png.set_exif(None);
-    png.chunks_mut().retain(|chunk| {
-        !matches!(
-            &chunk.kind(),
-            b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" | b"eXIf"
-        )
+    let filtered_exif = png.exif().and_then(|raw| filter_exif_bytes(&raw, opts));
+
+    png.chunks_mut().retain(|chunk| match &chunk.kind() {
+        b"tEXt" => {
+            let (keyword, _) = split_null(chunk.contents());
+            opts.should_keep(&format!("PNG:tEXt:{keyword}"))
+        }
+        b"iTXt" => {
+            let (keyword, _) = split_null(chunk.contents());
+            opts.should_keep(&format!("PNG:iTXt:{keyword}"))
+        }
+        b"zTXt" => {
+            let (keyword, _) = split_null(chunk.contents());
+            opts.should_keep(&format!("PNG:zTXt:{keyword}"))
+        }
+        b"tIME" => opts.should_keep("PNG:tIME"),
+        b"eXIf" => false,
+        _ => true,
     });
+
+    if let Some(exif_bytes) = filtered_exif {
+        png.set_exif(Some(Bytes::from(exif_bytes)));
+    }
 
     png.encoder()
         .write_to(out_buf)
@@ -316,13 +340,21 @@ fn clean_png(bytes: Bytes, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn clean_webp(bytes: Bytes, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
+fn clean_webp(bytes: Bytes, opts: &CleanOptions, out_buf: &mut Vec<u8>) -> Result<(), CoreError> {
     let mut webp =
         WebP::from_bytes(bytes).map_err(|e| CoreError::ParseError(format!("WebP parse: {e}")))?;
 
-    webp.set_exif(None);
-    webp.chunks_mut()
-        .retain(|chunk| !matches!(&chunk.id(), b"XMP " | b"EXIF"));
+    let filtered_exif = webp.exif().and_then(|raw| filter_exif_bytes(&raw, opts));
+
+    webp.chunks_mut().retain(|chunk| match &chunk.id() {
+        b"XMP " => opts.should_keep("XMP:Packet"),
+        b"EXIF" => false,
+        _ => true,
+    });
+
+    if let Some(exif_bytes) = filtered_exif {
+        webp.set_exif(Some(Bytes::from(exif_bytes)));
+    }
 
     webp.encoder()
         .write_to(out_buf)
@@ -370,32 +402,388 @@ fn parse_exif_entries(
     }
 }
 
-fn extract_orientation(exif_bytes: &[u8]) -> Option<u16> {
-    let raw = exif_bytes.strip_prefix(EXIF_HEADER).unwrap_or(exif_bytes);
-    let exif_data = exif::Reader::new().read_raw(raw.to_vec()).ok()?;
-    let field = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
-    let val = field.value.get_uint(0)?;
-    u16::try_from(val).ok().filter(|&v| (1..=8).contains(&v))
+struct FilteredEntry {
+    tag: u16,
+    field_type: u16,
+    count: u32,
+    inline: [u8; 4],
+    ext_data: Option<Vec<u8>>,
 }
 
-/// Builds a minimal little-endian TIFF/EXIF block containing only the Orientation tag (0x0112).
-fn build_minimal_orientation_exif(orientation: u16) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(26);
-    // TIFF header: little-endian ("II"), magic 42, IFD0 offset 8
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    // IFD0: 1 entry
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    // Entry: tag=0x0112 (Orientation), type=3 (SHORT), count=1, value=orientation (padded to 4 bytes)
-    buf.extend_from_slice(&0x0112u16.to_le_bytes());
-    buf.extend_from_slice(&3u16.to_le_bytes());
-    buf.extend_from_slice(&1u32.to_le_bytes());
-    buf.extend_from_slice(&orientation.to_le_bytes());
-    buf.extend_from_slice(&[0u8, 0u8]);
-    // Next IFD offset: 0 (none)
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf
+const TAG_ORIENTATION: u16 = 0x0112;
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_GPS_IFD: u16 = 0x8825;
+const TAG_INTEROP_IFD: u16 = 0xA005;
+
+fn filter_exif_bytes(exif_bytes: &[u8], opts: &CleanOptions) -> Option<Vec<u8>> {
+    let raw = exif_bytes.strip_prefix(EXIF_HEADER).unwrap_or(exif_bytes);
+
+    if exif::Reader::new().read_raw(raw.to_vec()).is_err() {
+        return opts.should_keep("EXIF:Raw").then(|| raw.to_vec());
+    }
+
+    if raw.len() < 8 {
+        return None;
+    }
+
+    let le = match &raw[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+
+    if read_u16(raw, 2, le)? != 42 {
+        return None;
+    }
+
+    let ifd0_offset = read_u32(raw, 4, le)? as usize;
+
+    let mut ifd0_entries = Vec::new();
+    let mut exif_ifd_offset = None;
+    let mut gps_ifd_offset = None;
+
+    parse_and_filter_ifd(
+        raw,
+        ifd0_offset,
+        le,
+        exif::Context::Tiff,
+        true,
+        opts,
+        &mut ifd0_entries,
+        |tag, off| match tag {
+            TAG_EXIF_IFD => exif_ifd_offset = Some(off),
+            TAG_GPS_IFD => gps_ifd_offset = Some(off),
+            _ => {}
+        },
+    );
+
+    let mut exif_entries = Vec::new();
+    let mut interop_ifd_offset = None;
+    if let Some(off) = exif_ifd_offset {
+        parse_and_filter_ifd(
+            raw,
+            off,
+            le,
+            exif::Context::Tiff,
+            false,
+            opts,
+            &mut exif_entries,
+            |tag, sub_off| {
+                if tag == TAG_INTEROP_IFD {
+                    interop_ifd_offset = Some(sub_off);
+                }
+            },
+        );
+    }
+
+    let mut interop_entries = Vec::new();
+    if let Some(off) = interop_ifd_offset {
+        parse_and_filter_ifd(
+            raw,
+            off,
+            le,
+            exif::Context::Interop,
+            false,
+            opts,
+            &mut interop_entries,
+            |_, _| {},
+        );
+    }
+
+    let mut gps_entries = Vec::new();
+    if let Some(off) = gps_ifd_offset {
+        parse_and_filter_ifd(
+            raw,
+            off,
+            le,
+            exif::Context::Gps,
+            false,
+            opts,
+            &mut gps_entries,
+            |_, _| {},
+        );
+    }
+
+    let has_interop = !interop_entries.is_empty();
+    if has_interop {
+        exif_entries.push(pointer_entry(TAG_INTEROP_IFD));
+    }
+
+    let has_exif = !exif_entries.is_empty();
+    if has_exif {
+        ifd0_entries.push(pointer_entry(TAG_EXIF_IFD));
+    }
+
+    let has_gps = !gps_entries.is_empty();
+    if has_gps {
+        ifd0_entries.push(pointer_entry(TAG_GPS_IFD));
+    }
+
+    if ifd0_entries.is_empty() {
+        return None;
+    }
+
+    ifd0_entries.sort_by_key(|e| e.tag);
+    exif_entries.sort_by_key(|e| e.tag);
+    interop_entries.sort_by_key(|e| e.tag);
+    gps_entries.sort_by_key(|e| e.tag);
+
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(if le { b"II" } else { b"MM" });
+    write_u16(&mut buf, 42, le);
+    write_u32(&mut buf, 8, le);
+
+    let (ifd0_pos, ifd0_ptrs) = write_ifd(&mut buf, &ifd0_entries, le)?;
+
+    if has_exif {
+        let (exif_pos, exif_ptrs) = write_ifd(&mut buf, &exif_entries, le)?;
+        patch_pointer(&mut buf, &ifd0_ptrs, TAG_EXIF_IFD, exif_pos, le)?;
+
+        if has_interop {
+            let (interop_pos, _) = write_ifd(&mut buf, &interop_entries, le)?;
+            patch_pointer(&mut buf, &exif_ptrs, TAG_INTEROP_IFD, interop_pos, le)?;
+        }
+    }
+
+    if has_gps {
+        let (gps_pos, _) = write_ifd(&mut buf, &gps_entries, le)?;
+        patch_pointer(&mut buf, &ifd0_ptrs, TAG_GPS_IFD, gps_pos, le)?;
+    }
+
+    debug_assert_eq!(ifd0_pos, 8);
+    Some(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_and_filter_ifd(
+    raw: &[u8],
+    offset: usize,
+    le: bool,
+    context: exif::Context,
+    is_ifd0: bool,
+    opts: &CleanOptions,
+    out: &mut Vec<FilteredEntry>,
+    mut on_pointer: impl FnMut(u16, usize),
+) {
+    let Some(count) = read_u16(raw, offset, le) else {
+        return;
+    };
+
+    for i in 0..usize::from(count) {
+        let Some(entry_off) = offset.checked_add(2 + i * 12) else {
+            break;
+        };
+        let Some(tag) = read_u16(raw, entry_off, le) else {
+            break;
+        };
+        let Some(field_type) = read_u16(raw, entry_off + 2, le) else {
+            break;
+        };
+        let Some(field_count) = read_u32(raw, entry_off + 4, le) else {
+            break;
+        };
+        let Some(inline_slice) = raw.get(entry_off + 8..entry_off + 12) else {
+            break;
+        };
+        let mut inline = [0u8; 4];
+        inline.copy_from_slice(inline_slice);
+
+        // Handle sub-IFD pointer tags separately; never copy raw pointers verbatim.
+        if (is_ifd0 && matches!(tag, TAG_EXIF_IFD | TAG_GPS_IFD))
+            || (!is_ifd0 && context == exif::Context::Tiff && tag == TAG_INTEROP_IFD)
+        {
+            if field_count == 1 && matches!(field_type, 4 | 13) {
+                let sub_off = read_u32(&inline, 0, le).unwrap_or(0) as usize;
+                if sub_off >= 8 && sub_off < raw.len() {
+                    on_pointer(tag, sub_off);
+                }
+            }
+            continue;
+        }
+
+        let key = format!("EXIF:{}", exif::Tag(context, tag));
+        let keep = if is_ifd0 && context == exif::Context::Tiff && tag == TAG_ORIENTATION {
+            if opts.should_keep(&key) {
+                true
+            } else if opts.keep_orientation {
+                let val = read_u16(&inline, 0, le).unwrap_or(0);
+                field_type == 3 && field_count == 1 && (2..=8).contains(&val)
+            } else {
+                false
+            }
+        } else {
+            opts.should_keep(&key)
+        };
+
+        if !keep {
+            continue;
+        }
+
+        let Some(type_size) = tiff_type_size(field_type) else {
+            continue;
+        };
+        let Some(byte_len) = (field_count as usize).checked_mul(type_size) else {
+            continue;
+        };
+
+        let ext_data = if byte_len <= 4 {
+            None
+        } else {
+            let val_off = read_u32(&inline, 0, le).unwrap_or(0) as usize;
+            let Some(val_end) = val_off.checked_add(byte_len) else {
+                continue;
+            };
+            let Some(slice) = raw.get(val_off..val_end) else {
+                continue;
+            };
+            Some(slice.to_vec())
+        };
+
+        out.push(FilteredEntry {
+            tag,
+            field_type,
+            count: field_count,
+            inline,
+            ext_data,
+        });
+    }
+}
+
+fn pointer_entry(tag: u16) -> FilteredEntry {
+    FilteredEntry {
+        tag,
+        field_type: 4, // LONG
+        count: 1,
+        inline: [0; 4],
+        ext_data: None,
+    }
+}
+
+/// Serializes an IFD (with next-IFD pointer set to 0) and its out-of-line data.
+/// Returns the IFD start offset and `(tag, value_field_offset)` pairs for patching sub-IFD pointers.
+fn write_ifd(
+    buf: &mut Vec<u8>,
+    entries: &[FilteredEntry],
+    le: bool,
+) -> Option<(usize, Vec<(u16, usize)>)> {
+    if !buf.len().is_multiple_of(2) {
+        buf.push(0);
+    }
+    let ifd_offset = buf.len();
+    let entry_count = u16::try_from(entries.len()).ok()?;
+    let ifd_size = 2 + entries.len() * 12 + 4;
+    buf.resize(ifd_offset + ifd_size, 0);
+
+    let mut ext_offsets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(ref ext) = entry.ext_data {
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).ok()?;
+            buf.extend_from_slice(ext);
+            ext_offsets.push(Some(off));
+        } else {
+            ext_offsets.push(None);
+        }
+    }
+
+    let mut ptr_positions = Vec::new();
+    write_u16_at(buf, ifd_offset, entry_count, le);
+    for (i, entry) in entries.iter().enumerate() {
+        let e_off = ifd_offset + 2 + i * 12;
+        write_u16_at(buf, e_off, entry.tag, le);
+        write_u16_at(buf, e_off + 2, entry.field_type, le);
+        write_u32_at(buf, e_off + 4, entry.count, le);
+        if let Some(off) = ext_offsets[i] {
+            write_u32_at(buf, e_off + 8, off, le);
+        } else {
+            buf[e_off + 8..e_off + 12].copy_from_slice(&entry.inline);
+            if matches!(entry.tag, TAG_EXIF_IFD | TAG_GPS_IFD | TAG_INTEROP_IFD) {
+                ptr_positions.push((entry.tag, e_off + 8));
+            }
+        }
+    }
+    // Next IFD offset is always 0 so embedded thumbnails (IFD1) are never preserved.
+    write_u32_at(buf, ifd_offset + 2 + entries.len() * 12, 0, le);
+
+    Some((ifd_offset, ptr_positions))
+}
+
+fn patch_pointer(
+    buf: &mut [u8],
+    ptr_positions: &[(u16, usize)],
+    tag: u16,
+    target_offset: usize,
+    le: bool,
+) -> Option<()> {
+    let target = u32::try_from(target_offset).ok()?;
+    if let Some((_, pos)) = ptr_positions.iter().find(|(t, _)| *t == tag) {
+        write_u32_at(buf, *pos, target, le);
+    }
+    Some(())
+}
+
+fn tiff_type_size(field_type: u16) -> Option<usize> {
+    match field_type {
+        1 | 2 | 6 | 7 => Some(1),
+        3 | 8 => Some(2),
+        4 | 9 | 11 | 13 => Some(4),
+        5 | 10 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+fn read_u16(data: &[u8], offset: usize, le: bool) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+    Some(if le {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    })
+}
+
+fn read_u32(data: &[u8], offset: usize, le: bool) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    })
+}
+
+fn write_u16(buf: &mut Vec<u8>, val: u16, le: bool) {
+    if le {
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn write_u32(buf: &mut Vec<u8>, val: u32, le: bool) {
+    if le {
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn write_u16_at(buf: &mut [u8], offset: usize, val: u16, le: bool) {
+    let bytes = if le {
+        val.to_le_bytes()
+    } else {
+        val.to_be_bytes()
+    };
+    buf[offset..offset + 2].copy_from_slice(&bytes);
+}
+
+fn write_u32_at(buf: &mut [u8], offset: usize, val: u32, le: bool) {
+    let bytes = if le {
+        val.to_le_bytes()
+    } else {
+        val.to_be_bytes()
+    };
+    buf[offset..offset + 4].copy_from_slice(&bytes);
 }
 
 fn split_null(data: &[u8]) -> (String, &[u8]) {
