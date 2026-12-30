@@ -77,6 +77,10 @@ pub enum Commands {
         #[arg(long)]
         strip_orientation: bool,
 
+        /// Metadata key to preserve (repeatable, e.g. --keep EXIF:Make --keep PDF:Author)
+        #[arg(long = "keep", value_name = "KEY")]
+        keep: Vec<String>,
+
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -153,16 +157,22 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             out_dir,
             dry_run,
             strip_orientation,
+            keep,
             json,
-        }) => cmd_clean(
-            &path,
-            &scan_opts,
-            in_place,
-            out_dir,
-            dry_run,
-            strip_orientation,
-            json,
-        ),
+        }) => {
+            let clean_opts = CleanOptions {
+                mode: if in_place {
+                    CleanMode::InPlace
+                } else {
+                    CleanMode::SafeCopy
+                },
+                output_dir: out_dir,
+                keep_orientation: !strip_orientation,
+                keep_keys: keep.into_iter().collect(),
+                dry_run,
+            };
+            cmd_clean(&path, &scan_opts, &clean_opts, json)
+        }
         Some(Commands::Verify { path, strict, json }) => cmd_verify(&path, &scan_opts, strict, json),
     }
 }
@@ -325,27 +335,13 @@ fn cmd_inspect(path: &Path, json: bool) -> Result<ExitCode, CoreError> {
 fn cmd_clean(
     path: &Path,
     scan_opts: &ScanOptions,
-    in_place: bool,
-    out_dir: Option<PathBuf>,
-    dry_run: bool,
-    strip_orientation: bool,
+    clean_opts: &CleanOptions,
     json: bool,
 ) -> Result<ExitCode, CoreError> {
     ensure_exists(path)?;
     let registry = HandlerRegistry::with_default_handlers();
     let reports = scan_path(path, &registry, scan_opts);
-
-    let mode = if in_place {
-        CleanMode::InPlace
-    } else {
-        CleanMode::SafeCopy
-    };
-    let clean_opts = CleanOptions {
-        mode,
-        output_dir: out_dir,
-        keep_orientation: !strip_orientation,
-        dry_run,
-    };
+    let dry_run = clean_opts.dry_run;
 
     let mut errors: Vec<PathError> = reports
         .iter()
@@ -359,14 +355,14 @@ fn cmd_clean(
 
     let targets: Vec<PathBuf> = reports
         .into_iter()
-        .filter(|r| r.error.is_none() && r.removable_count() > 0)
+        .filter(|r| r.error.is_none() && r.entries.iter().any(|e| clean_opts.will_remove_entry(e)))
         .map(|r| r.path)
         .collect();
 
     let results: Vec<Result<CleanReport, PathError>> = targets
         .par_iter()
         .map(|file_path| {
-            clean_file(file_path, path, &registry, &clean_opts).map_err(|err| PathError {
+            clean_file(file_path, path, &registry, clean_opts).map_err(|err| PathError {
                 path: file_path.clone(),
                 error: err.to_string(),
             })

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -123,6 +124,7 @@ pub struct CleanOptions {
     pub output_dir: Option<PathBuf>,
     pub keep_orientation: bool,
     pub dry_run: bool,
+    pub keep_keys: HashSet<String>,
 }
 
 impl Default for CleanOptions {
@@ -132,7 +134,26 @@ impl Default for CleanOptions {
             output_dir: None,
             keep_orientation: true,
             dry_run: false,
+            keep_keys: HashSet::new(),
         }
+    }
+}
+
+impl CleanOptions {
+    /// Returns true if the given metadata key should be preserved during cleaning.
+    pub fn should_keep(&self, key: &str) -> bool {
+        self.keep_keys.contains(key)
+    }
+
+    /// Returns true if an inspected metadata entry will be removed under these options.
+    pub fn will_remove_entry(&self, entry: &MetadataEntry) -> bool {
+        if self.should_keep(&entry.key) {
+            return false;
+        }
+        if entry.key == "EXIF:Orientation" {
+            return !self.keep_orientation;
+        }
+        entry.will_remove
     }
 }
 
